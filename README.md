@@ -72,6 +72,13 @@ In Python, inspect `FixReport.candidate_counts` for generation outcomes,
 `events` for retry decisions and `pool` for immutable candidate records
 containing only visible evidence.
 
+Use `--max-calls 4` to allow up to four model requests per issue. Localization
+fallback, parallel candidates and transport retries share this limit. Failed
+requests count too. The default `agent.max_calls: null` leaves the existing
+token and iteration limits in control. For one candidate per round, set
+`agent.num_candidates: 1`. Each request event records a SHA-256 digest of its
+serialized messages in `prompt_hash` so you can compare inputs across attempts.
+
 ### Verify and export a fix
 
 Run against a repository with a committed HEAD. Each pytest run uses a separate copy. Local runs

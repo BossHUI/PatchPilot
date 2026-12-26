@@ -27,6 +27,8 @@ agent:
   max_iterations: 4
   # Reserve estimated input and maximum output per request
   token_budget: 60000
+  # Count all model requests, including localization, failures and transport retries.
+  max_calls: null
 
 # Code indexing settings
 indexer:

@@ -166,10 +166,12 @@ class BugLocalizer:
         retrieval = []
         for path in files:
             header = f"# File: {path}"
+            # Use the indexed snapshot even when the working tree has since changed.
+            lines = self.index.files[path].source.splitlines(keepends=True)
             for sym in self.index.symbols_in_file(path):
                 if sym.qualname not in qualnames:
                     continue
-                snippet = sym.snippet(self.index.repo_root).rstrip()
+                snippet = "".join(lines[sym.start_line - 1:sym.end_line]).rstrip()
                 if sym.kind == "class":
                     snippet = snippet.split("\n", 1)[0]
                 prefix = [header] if header else []

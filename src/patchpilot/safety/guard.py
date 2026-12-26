@@ -42,6 +42,12 @@ class LoopGuard:
             )
         return None
 
+    @staticmethod
+    def check_call_budget(llm: LLMClient) -> Optional[GuardDecision]:
+        if llm.max_calls is not None and llm.started_calls >= llm.max_calls:
+            return GuardDecision(False, "Call budget exhausted")
+        return None
+
     def check_stuck(
         self, current: CandidatePatch, history: List[CandidatePatch]
     ) -> Optional[GuardDecision]:
@@ -73,7 +79,7 @@ class LoopGuard:
         cap = self.check_iteration_cap(iteration)
         if cap:
             return cap
-        budget = self.check_token_budget(llm)
+        budget = self.check_token_budget(llm) or self.check_call_budget(llm)
         if budget:
             return budget
         if current:

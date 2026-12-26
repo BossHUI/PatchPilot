@@ -57,6 +57,7 @@ def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
 @click.option("--locate-only", is_flag=True, help="Print ranked source windows without running tests or a model.")
 @click.option("--localizer", type=click.Choice(["heuristic", "lexical", "fixed", "graph"]), help="Retrieval strategy.")
 @click.option("--context-tokens", type=click.IntRange(min=1), help="Source context token budget.")
+@click.option("--max-calls", type=click.IntRange(min=1), help="Cap model requests including retries and localization.")
 @click.option("--edit-format", type=click.Choice(["local", "full"]), help="Model output protocol.")
 @click.option("--retry-policy", type=click.Choice(["independent", "feedback", "relocate"]),
               help="Retry with independent samples, fixed context or adaptive retrieval.")
@@ -76,6 +77,7 @@ def main(
     localizer: Optional[str],
     locate_only: bool,
     context_tokens: Optional[int],
+    max_calls: Optional[int],
     no_apply: bool,
     predict: bool,
 ) -> None:
@@ -95,6 +97,8 @@ def main(
         cfg["indexer"]["strategy"] = localizer
     if context_tokens:
         cfg["agent"]["context_tokens"] = context_tokens
+    if max_calls is not None:
+        cfg["agent"]["max_calls"] = max_calls
     if predict:
         cfg["agent"]["prediction_only"] = True
     if locate_only:

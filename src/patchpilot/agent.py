@@ -83,6 +83,7 @@ class FixAgent:
             small_model=llm_cfg.get("small_model"),
             request_timeout=llm_cfg.get("request_timeout", 120),
             offline=llm_cfg.get("offline", False),
+            max_calls=config["agent"].get("max_calls"),
         )
 
         self.guard = LoopGuard(
@@ -174,8 +175,8 @@ class FixAgent:
                     if error:
                         report.stop_reason = error
                         report.success = False
-        except BudgetExceeded:
-            report.stop_reason = "Token budget exhausted"
+        except BudgetExceeded as exc:
+            report.stop_reason = str(exc)
         except (ValueError, OSError, CalledProcessError) as exc:
             report.infra_error = type(exc).__name__
             report.success = False
@@ -244,7 +245,7 @@ class FixAgent:
                     lines=patch.diff.count("\n") if patch else 0,
                 ))
             if not candidates and self.llm.budget_blocked:
-                report.stop_reason = "Token budget exhausted"
+                report.stop_reason = self.llm.block_reason
                 return
             if not candidates:
                 if (state and state.policy != "independent" and not state.corrected
@@ -312,6 +313,10 @@ class FixAgent:
                 return
             if iteration >= self.guard.max_iterations:
                 continue
+            limit = self.guard.check_call_budget(self.llm)
+            if limit:
+                report.stop_reason = limit.reason
+                return
             feedback = max(viable, key=lambda c: (c.full is not None, c.pass_ratio))
             parent = feedback.patch_id
             action, report.diagnosis, evidence = state.update(feedback, candidates, self.call_graph)

@@ -38,6 +38,8 @@ coverage.xml
 
 # Local planning and PatchPilot runs
 /PLAN.md
+/docs/EXPERIMENTS.md
+/docs/CAREER.md
 /eval/
 /assessment/
 /example/

@@ -1,6 +1,7 @@
 """OpenAI-compatible chat client with usage tracking and JSON mode."""
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -49,7 +50,11 @@ class LLMClient:
         small_model: Optional[str] = None,
         request_timeout: int = 120,
         offline: bool = False,
+        max_calls: Optional[int] = None,
     ):
+        if max_calls is not None and (type(max_calls) is not int or max_calls < 1):
+            raise ValueError("max_calls must be a positive integer")
+        self.max_calls = max_calls
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -77,14 +82,23 @@ class LLMClient:
         self.reserved = 0
         self.requests = []
         self.budget_blocked = False
+        self.block_reason = ""
+        self.started_calls = 0
 
     def _reserve(self, cost: int, event: dict) -> None:
         with self._lock:
             projected = self.usage.total_tokens + self.reserved + cost
-            if self.budget is not None and projected > self.budget:
+            reason = ""
+            if self.max_calls is not None and self.started_calls >= self.max_calls:
+                reason = "Call budget exhausted"
+            elif self.budget is not None and projected > self.budget:
+                reason = "Token budget exhausted"
+            if reason:
                 self.budget_blocked = True
-                self.requests.append(dict(event, status="budget_blocked", required=cost))
-                raise BudgetExceeded("Token budget exhausted")
+                self.block_reason = reason
+                self.requests.append(dict(event, status="budget_blocked", required=cost, reason=reason))
+                raise BudgetExceeded(reason)
+            self.started_calls += 1
             self.reserved += cost
 
     @property
@@ -113,11 +127,14 @@ class LLMClient:
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        prompt = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        serialized = json.dumps(messages, ensure_ascii=False)
+        prompt = estimate_tokens(serialized)
+        prompt_hash = hashlib.sha256(serialized.encode()).hexdigest()
         reserve = prompt + kwargs["max_tokens"]
         for attempt in range(retries + 1):
             event = dict(stage="generate" if candidate_id else "localize",
                          candidate_id=candidate_id, retry=attempt, model=kwargs["model"],
+                         prompt_hash=prompt_hash,
                          temperature=kwargs["temperature"], max_tokens=kwargs["max_tokens"])
             self._reserve(reserve, event)
             # An interrupted request may still be billed. Charge the reservation
@@ -151,7 +168,8 @@ class LLMClient:
                         event, estimated=estimated, prompt_tokens=used_in,
                         completion_tokens=used_out, duration_ms=round((time.monotonic()-start)*1000),
                     ))
-            time.sleep(1.5 * (attempt + 1))
+            if self.max_calls is None or self.started_calls < self.max_calls:
+                time.sleep(1.5 * (attempt + 1))
         raise ValueError("retries must be non-negative")
 
     def chat_small(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:
