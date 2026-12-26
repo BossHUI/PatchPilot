@@ -38,7 +38,11 @@ coverage.xml
 
 # Local planning and PatchPilot runs
 /PLAN.md
-/eval/results/
+/eval/
+/assessment/
+/example/
+/examples/
+/tests/
 /runs/
 workspace/
 *.patch
