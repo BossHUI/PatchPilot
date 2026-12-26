@@ -29,12 +29,14 @@ class BugLocalizer:
         llm: Optional[LLMClient] = None,
         caller_depth: int = 2,
         callee_depth: int = 1,
+        context_tokens: Optional[int] = None,
     ):
         self.index = index
         self.call_graph = call_graph
         self.llm = llm
         self.caller_depth = caller_depth
         self.callee_depth = callee_depth
+        self.context_tokens = context_tokens
 
     def localize(
         self,
@@ -133,20 +135,28 @@ class BugLocalizer:
         parts = []
         retrieval = []
         for path in files:
-            parts.append(f"# File: {path}")
+            header = f"# File: {path}"
             for sym in self.index.symbols_in_file(path):
                 if sym.qualname not in qualnames:
                     continue
                 snippet = sym.snippet(self.index.repo_root).rstrip()
                 if sym.kind == "class":
                     snippet = snippet.split("\n", 1)[0]
+                prefix = [header] if header else []
+                tokens = estimate_tokens(snippet)
+                if self.context_tokens is not None:
+                    size = estimate_tokens("\n".join([*parts, *prefix, snippet]) + "\n")
+                    if size > self.context_tokens:
+                        snippet = ""
                 if snippet:
-                    parts.append(snippet)
+                    parts.extend([*prefix, snippet])
+                    header = ""
                 retrieval.append(dict(
                     rank=len(retrieval) + 1, path=path, symbol=sym.qualname,
                     start=sym.start_line, end=sym.end_line,
                     included_end=sym.start_line + snippet.count("\n") if snippet else None,
-                    tokens=estimate_tokens(snippet), source="heuristic",
+                    tokens=tokens, included_tokens=tokens if snippet else 0, source="heuristic",
                 ))
-            parts.append("")
+            if not header:
+                parts.append("")
         return "\n".join(parts), retrieval

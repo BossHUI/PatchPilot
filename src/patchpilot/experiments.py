@@ -148,6 +148,8 @@ class RunStore:
 def replay_run(root):
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_bytes())
+    if digest(manifest["config"]) != manifest["config_digest"]:
+        raise ValueError("Config digest mismatch")
     grouped = {t["run_id"]: [] for t in manifest["tasks"]}
     for line in (root / "events.jsonl").read_bytes().splitlines():
         event = json.loads(line)
@@ -155,7 +157,10 @@ def replay_run(root):
     predictions = [json.loads(row) for row in (root / "predictions.jsonl").read_bytes().splitlines()]
     results = {}
     for task, prediction in zip(manifest["tasks"], predictions):
-        result = replay(grouped[task["run_id"]])
+        trace = grouped[task["run_id"]]
+        if not trace or any(e["instance_id"] != task["instance_id"] for e in trace):
+            raise ValueError("Missing or mismatched task trace")
+        result = replay(trace)
         diff = prediction["model_patch"]
         if (prediction["instance_id"] != task["instance_id"] or
                 (patch_hash(diff) if diff else None) != result["patch_hash"]):

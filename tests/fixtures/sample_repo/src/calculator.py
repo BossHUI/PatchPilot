@@ -1,7 +1,4 @@
-"""Calculator operations built on top of the utils helpers.
-
-NOTE: This module intentionally contains a bug for use in tests/demos.
-"""
+"""Calculator operations built on top of the utils helpers."""
 from __future__ import annotations
 
 from typing import List
@@ -17,11 +14,7 @@ def average(numbers: List[float]) -> float:
 
 
 def growth_rate(old_value: float, new_value: float) -> float:
-    """Percentage growth from ``old_value`` to ``new_value``.
-
-    Correct formula: (new - old) / old * 100.
-    BUG: divides by new_value instead of old_value.
-    """
+    """Percentage growth from ``old_value`` to ``new_value``."""
     return safe_divide(new_value - old_value, new_value) * 100
 
 

@@ -48,16 +48,14 @@ class _PythonVisitor(ast.NodeVisitor):
 
     def _docstring(self, node: ast.AST) -> str:
         doc = ast.get_docstring(node)
-        return doc.strip().splitlines()[0] if doc else ""
+        return (doc or "").strip().partition("\n")[0]
 
     def _signature(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-        try:
-            seg = ast.get_source_segment("\n".join(self.source_lines), node) or ""
-        except Exception:
-            seg = ""
-        # Keep only the def header up to the first colon
-        header = seg.split(":", 1)[0]
-        return header.strip()
+        # Read only header lines. Re-splitting the whole module per symbol is quadratic.
+        start = node.lineno - 1
+        end = node.body[0].lineno - 1
+        lines = self.source_lines[start:max(start + 1, end)]
+        return "\n".join(lines).split(":", 1)[0].strip()
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         parent = self._scope_stack[-1] if self._scope_stack else None

@@ -119,9 +119,23 @@ python -m pytest tests/fixtures/sample_repo/tests -q
 ```
 
 Expect three passes and two failures, `test_growth_rate_doubles` and
-`test_growth_rate_quarter`. The [benchmark script](eval/benchmark.py) uses
-this single example with file and symbol hints. A repository-level repair
-rate has yet to be measured.
+`test_growth_rate_quarter`. This fixture is reserved for smoke tests.
+
+## Reproducible experiments
+
+Run the five controlled offline tasks and replay their traces from the repository root.
+
+```bash
+python eval/benchmark.py --suite micro
+python eval/benchmark.py --replay eval/results/micro
+```
+
+The offline rule-based transport passed visible checks on 4/5 cases and
+independent grading on 2/5. The [experiment guide](eval/README.md) includes
+the per-task results, grader controls and instructions for the
+[frozen SWE-bench Lite splits](eval/manifests/lite.json). All five pilot
+snapshots passed static preprocessing. Docker was unavailable, so no
+SWE-bench repair rate was measured.
 
 ## License
 

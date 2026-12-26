@@ -48,6 +48,7 @@ class LLMClient:
         max_tokens: int = 2048,
         small_model: Optional[str] = None,
         request_timeout: int = 120,
+        offline: bool = False,
     ):
         self.model = model
         self.temperature = temperature
@@ -56,6 +57,8 @@ class LLMClient:
         self._lock = Lock()
         self.reset()
         self._client = None
+        if offline:
+            return
         try:
             from openai import OpenAI
 

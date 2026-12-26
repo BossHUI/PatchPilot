@@ -65,3 +65,9 @@ def test_syntax_error_returns_empty_extraction():
     parser = ASTParser()
     extraction = parser.parse_source("def broken(:\n", "bad.py")
     assert extraction.symbols == []
+
+
+def test_whitespace_docstring():
+    source = 'def blank():\n    """\\u2003"""\n    return None\n'
+    symbol = ASTParser().parse_source(source, "blank.py").symbols[0]
+    assert symbol.docstring == ""

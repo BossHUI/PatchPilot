@@ -31,6 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest-cov", "black", "ruff"]
 docker = ["docker>=6.0"]
+benchmark = ["duckdb>=1.1"]
 
 [project.urls]
 Repository = "https://github.com/BossHUI/PatchPilot"

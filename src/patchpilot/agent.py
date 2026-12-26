@@ -33,7 +33,7 @@ class FixReport:
     history: List[CandidatePatch] = field(default_factory=list)
 
     prediction: Optional[CandidatePatch] = None
-    visible_passed: bool = False
+    visible_passed: Optional[bool] = False
     applied: bool = False
     resolved: Optional[bool] = None
     stop_reason: str = ""
@@ -74,6 +74,7 @@ class FixAgent:
             max_tokens=llm_cfg.get("max_tokens", 2048),
             small_model=llm_cfg.get("small_model"),
             request_timeout=llm_cfg.get("request_timeout", 120),
+            offline=llm_cfg.get("offline", False),
         )
 
         self.guard = LoopGuard(
@@ -97,7 +98,8 @@ class FixAgent:
         self.localizer = BugLocalizer(
             self.index,
             self.call_graph,
-            self.llm,
+            None if self.config["agent"].get("heuristic_only") else self.llm,
+            context_tokens=self.config["agent"].get("context_tokens"),
             caller_depth=self.config["indexer"]["caller_depth"],
             callee_depth=self.config["indexer"]["callee_depth"],
         )
@@ -118,20 +120,12 @@ class FixAgent:
             with TemporaryDirectory(prefix="pp-") as tmp:
                 workspace = Workspace(self.repo_root, Path(tmp) / "base")
                 self._index(workspace.base)
-                with workspace.checkout() as root:
-                    report.baseline = self._run(root, stage="baseline")
-                baseline = report.baseline
-                report.events.append(observe(baseline))
-                predict = self.config["agent"].get("prediction_only", False)
-                if baseline.environment_error or not baseline.complete:
-                    report.stop_reason = baseline.environment_error or "Incomplete baseline"
-                    if not (predict and baseline.exit_code == 5 and not baseline.total):
-                        report.infra_error = report.stop_reason
-                        return report
-                elif baseline.passed or not baseline.failures:
-                    report.stop_reason = "Defect not reproduced in visible tests"
-                    if not predict:
-                        return report
+                static = self.config["agent"].get("static_prediction", False)
+                if static:
+                    if not self.config["agent"].get("prediction_only") or apply or hint_files or hint_symbols:
+                        raise ValueError("Static prediction requires no hints, no delivery and prediction_only")
+                elif not self._baseline(workspace, report):
+                    return report
                 if self.guard.check_token_budget(self.llm):
                     report.stop_reason = "Token budget exhausted"
                     return report
@@ -156,6 +150,21 @@ class FixAgent:
             self._requests(report)
             report.finish(self.llm.usage)
         return report
+
+    def _baseline(self, workspace, report):
+        with workspace.checkout() as root:
+            baseline = report.baseline = self._run(root, stage="baseline")
+        report.events.append(observe(baseline))
+        predict = self.config["agent"].get("prediction_only", False)
+        if baseline.environment_error or not baseline.complete:
+            report.stop_reason = baseline.environment_error or "Incomplete baseline"
+            if not (predict and baseline.exit_code == 5 and not baseline.total):
+                report.infra_error = report.stop_reason
+                return False
+        elif baseline.passed or not baseline.failures:
+            report.stop_reason = "Defect not reproduced in visible tests"
+            return predict
+        return True
 
     def _requests(self, report):
         report.events.extend(dict(kind="request", **e) for e in self.llm.requests)
