@@ -57,6 +57,9 @@ def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
 @click.option("--locate-only", is_flag=True, help="Print ranked source windows without running tests or a model.")
 @click.option("--localizer", type=click.Choice(["heuristic", "lexical", "fixed", "graph"]), help="Retrieval strategy.")
 @click.option("--context-tokens", type=click.IntRange(min=1), help="Source context token budget.")
+@click.option("--edit-format", type=click.Choice(["local", "full"]), help="Model output protocol.")
+@click.option("--retry-policy", type=click.Choice(["independent", "feedback", "relocate"]),
+              help="Retry with independent samples, fixed context or adaptive retrieval.")
 @click.option("--save-patch", type=click.Path(), help="Write the winning patch to this path.")
 @click.option("--no-apply", is_flag=True, help="Evaluate in disposable copies and skip the final write.")
 @click.option("--predict", is_flag=True, help="Export an unverified prediction for independent grading.")
@@ -68,6 +71,8 @@ def main(
     hint_symbols: tuple,
     config_path: Optional[str],
     save_patch: Optional[str],
+    edit_format: Optional[str],
+    retry_policy: Optional[str],
     localizer: Optional[str],
     locate_only: bool,
     context_tokens: Optional[int],
@@ -82,6 +87,10 @@ def main(
         sys.exit(2)
 
     cfg = load_config(config_path)
+    if edit_format:
+        cfg["agent"]["edit_format"] = edit_format
+    if retry_policy:
+        cfg["agent"]["retry_policy"] = retry_policy
     if localizer:
         cfg["indexer"]["strategy"] = localizer
     if context_tokens:

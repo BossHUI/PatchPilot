@@ -22,6 +22,7 @@ class FailureDiagnosis:
     summary: str = ""
     frames: List[StackFrame] = field(default_factory=list)
     repair_hint: str = ""
+    evidence: str = ""
 
     def compact(self) -> str:
         return (
@@ -33,7 +34,9 @@ class FailureDiagnosis:
 class FailureParser:
     # Frame lines look like:  File "/path/x.py", line 12, in func
     FRAME_RE = re.compile(r'File "(.+?)", line (\d+)(?:, in (.+))?')
-    ASSERT_RE = re.compile(r"assert\s+(.+)")
+    SHORT_FRAME = re.compile(
+        r"^\s*((?:[A-Za-z]:)?[^:\n]+?\.py):(\d+):\s*(?:in\s+([\w.]+))?", re.M
+    )
     EQUAL_RE = re.compile(r"E\s+assert\s+(.+?)\s*==\s*(.+)")
 
     def parse(self, output: str, failed_test: Optional[str] = None) -> FailureDiagnosis:
@@ -46,12 +49,27 @@ class FailureParser:
         diag.repair_hint = self._hint(diag)
         return diag
 
+    @staticmethod
+    def signature(result):
+        """Stable, hashable evidence from the same execution that failed."""
+        def normalize(value):
+            value = value.replace("\\", "/")
+            value = re.sub(r"(?<![\w./])(?:[A-Za-z]:)?/(?:[^\s/]+/)+", "<dir>/", value)
+            value = re.sub(r"\b(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?Z?", "<time>", value)
+            return " ".join(value.split())
+
+        evidence = []
+        for line in result.stdout.splitlines():
+            if re.match(r"^\s*(?:E\s+|assert\s+|[\w.]+(?:Error|Exception):)", line):
+                evidence.append(normalize(line))
+        return tuple(sorted(normalize(t) for t in result.failed_tests)), tuple(sorted(evidence))
+
     # ---- Components -------------------------------------------------
 
     def _first_failed_test(self, output: str) -> str:
         for line in output.splitlines():
             line = line.strip()
-            if line.startswith("FAILED"):
+            if line.startswith("FAILED "):
                 return line.split()[1]
         # Header of a failure block:  _ test_name _
         m = re.search(r"_{3,}\s+([A-Za-z_][\w\[\].-]*)\s+_{3,}", output)
@@ -59,8 +77,9 @@ class FailureParser:
 
     def _frames(self, output: str) -> List[StackFrame]:
         frames: List[StackFrame] = []
-        for m in self.FRAME_RE.finditer(output):
-            file_path = m.group(1)
+        matches = [*self.FRAME_RE.finditer(output), *self.SHORT_FRAME.finditer(output)]
+        for m in sorted(matches, key=lambda hit: hit.start()):
+            file_path = m.group(1).replace("\\", "/")
             # Skip framework / site-packages frames to reduce noise
             if any(skip in file_path for skip in ("site-packages", "lib/python", "/usr/lib")):
                 continue

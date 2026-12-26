@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .llm.client import Usage
+from .runner.failure_parser import FailureParser
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,8 @@ def observe(result, candidate_id=None):
                 test_ids=[safe(t.split("[")[0]) for t in result.test_ids[:200]],
                 test_count=len(result.test_ids), usage=None,
                 failure_signature=safe(result.environment_error) or
-                ("test_failure" if result.failures else "incomplete" if not result.complete else ""))
+                (digest(FailureParser.signature(result)) if result.failures else
+                 "incomplete" if not result.complete else ""))
 
 
 def replay(events):

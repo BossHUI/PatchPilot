@@ -12,8 +12,7 @@ from ..llm.client import BudgetExceeded, LLMClient
 from ..planner.localizer import LocalizationResult
 from ..runner.failure_parser import FailureDiagnosis
 from ..runner.test_runner import TestResult
-from ..utils.git_utils import GitUtils
-from ..runner.workspace import editable
+from .edits import InvalidEdit, build_patch
 
 
 @dataclass
@@ -22,6 +21,8 @@ class CandidatePatch:
     diff: str
     changed_files: List[str] = field(default_factory=list)
     reasoning: str = ""
+    content_hash: str = ""
+    applicable: bool = False
     # Filled after running tests
     test_passed: bool = False
     pass_ratio: float = 0.0
@@ -38,7 +39,13 @@ SYSTEM_PROMPT = (
 
 
 class PatchGenerator:
-    def __init__(self, index: SymbolIndex, llm: LLMClient):
+    def __init__(self, index: SymbolIndex, llm: LLMClient, edit_format="full"):
+        if edit_format not in ("local", "full"):
+            raise ValueError("Unknown edit format")
+        self.edit_format = edit_format
+        self.seen = set()
+        self.outcomes = {}
+        self.anchor_error = None
         self.index = index
         self.llm = llm
 
@@ -52,6 +59,8 @@ class PatchGenerator:
     ) -> List[CandidatePatch]:
         """Sample N independent fixes in parallel and diff them against originals."""
         self.model_errors = 0
+        self.outcomes = {}
+        self.anchor_error = None
         if num_candidates < 1:
             return []
         candidates = []
@@ -63,14 +72,20 @@ class PatchGenerator:
                     self.llm.chat_json, messages, candidate_id=f"{iteration}.{seed + 1}"
                 ))
             for i, future in enumerate(futures, 1):
+                cid = f"{iteration}.{i}"
                 try:
                     payload = future.result()
-                except (BudgetExceeded, json.JSONDecodeError):
+                except BudgetExceeded:
+                    self.outcomes[cid] = dict(status="budget")
+                    continue
+                except json.JSONDecodeError:
+                    self.outcomes[cid] = dict(status="invalid")
                     continue
                 except Exception:
                     self.model_errors += 1
+                    self.outcomes[cid] = dict(status="model_error")
                     continue
-                patch = self._payload_to_patch(f"{iteration}.{i}", payload, localization)
+                patch = self._payload_to_patch(cid, payload, localization)
                 if patch:
                     candidates.append(patch)
         return candidates
@@ -96,46 +111,45 @@ class PatchGenerator:
                 f"## Previous attempt failed\n{diagnosis.summary}\n"
                 f"Failed test: {diagnosis.failed_test}\n"
                 f"Assertion: expected {diagnosis.expected}, got {diagnosis.actual}\n"
-                f"Hint: {diagnosis.repair_hint}\n"
+                f"Hint: {diagnosis.repair_hint}\n{diagnosis.evidence}"
             )
+        if self.edit_format == "local":
+            system = ("Fix the bug with minimal local edits to existing source files. "
+                      "Each search must match exactly once against the ORIGINAL file. "
+                      "Include nearby lines to disambiguate. Preserve whitespace. "
+                      "Do not overlap edits or edit tests.")
+            schema = '{"edits":[{"path":"relative/path.py","search":"exact text","replace":"new text"}]}'
+        else:
+            system = SYSTEM_PROMPT
+            schema = ('{"files": [{"path": "relative/path.py", "content": "<full new file>"}], '
+                      '"reasoning": "<one sentence>"}')
         user_parts.append(
-            "## Output\nReturn ONLY JSON with this shape:\n"
-            '{"files": [{"path": "relative/path.py", "content": "<full new file>"}], '
-            '"reasoning": "<one sentence>"}\n'
+            f"## Output\nReturn ONLY JSON with this shape:\n{schema}\n"
             f"You are candidate #{seed + 1}; explore a distinct fix approach."
         )
         return [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": "\n".join(user_parts)},
         ]
 
     def _payload_to_patch(
         self, patch_id: str, payload: Optional[dict], localization: LocalizationResult
     ) -> Optional[CandidatePatch]:
-        if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+        try:
+            diff, paths, key = build_patch(Path(self.index.repo_root), payload, self.edit_format)
+        except InvalidEdit as exc:
+            self.outcomes[patch_id] = dict(status="partial" if exc.partial else exc.reason,
+                                           reason=exc.reason)
+            if exc.reason in ("missing", "ambiguous", "overlap") and not self.anchor_error:
+                self.anchor_error = patch_id, exc
             return None
-        root = Path(self.index.repo_root)
-        edits = {}
-        for item in payload["files"]:
-            if not isinstance(item, dict):
-                return None
-            path, content = item.get("path"), item.get("content")
-            if not isinstance(path, str) or not isinstance(content, str) or not content:
-                return None
-            path = path.replace("\\", "/")
-            if not editable(root, path) or path in edits or "\x00" in content:
-                return None
-            edits[path] = content.replace("\r\n", "\n")
-
-        diffs = {}
-        for path, content in edits.items():
-            try:
-                original = (root / path).read_text(encoding="utf-8")
-            except (UnicodeError, OSError):
-                return None
-            if original != content:
-                diffs[path] = GitUtils.make_unified_diff(path, original, content)
-        if not diffs:
+        except (OSError, UnicodeError):
+            self.outcomes[patch_id] = dict(status="invalid")
             return None
-        return CandidatePatch(patch_id, "".join(diffs.values()), list(diffs),
-                              reasoning=payload.get("reasoning", ""))
+        if key in self.seen:
+            self.outcomes[patch_id] = dict(status="duplicate", content_hash=key)
+            return None
+        self.seen.add(key)
+        self.outcomes[patch_id] = dict(status="valid", content_hash=key)
+        return CandidatePatch(patch_id, diff, paths, reasoning=payload.get("reasoning", ""),
+                              content_hash=key)

@@ -1,6 +1,7 @@
 """Core agent orchestration: localize -> sample patches -> test -> verify -> iterate."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,8 @@ from .indexer.symbol_index import SymbolIndex
 from .llm.client import BudgetExceeded, LLMClient, Usage, estimate_tokens
 from .experiments import observe, patch_hash, safe
 from .runner.workspace import Workspace
+from .planner.selection import VisibleCandidate, select
+from .planner.feedback import RetryState, anchor_diagnosis
 from .planner.localizer import BugLocalizer, LocalizationResult
 from .planner.patch_gen import CandidatePatch, PatchGenerator
 from .runner.failure_parser import FailureDiagnosis, FailureParser
@@ -32,6 +35,7 @@ class FixReport:
     diagnosis: Optional[FailureDiagnosis] = None
     history: List[CandidatePatch] = field(default_factory=list)
 
+    pool: tuple[VisibleCandidate, ...] = ()
     prediction: Optional[CandidatePatch] = None
     visible_passed: Optional[bool] = False
     applied: bool = False
@@ -51,6 +55,10 @@ class FixReport:
                        stop_reason=reason, cost=asdict(usage))
         self.events.append(dict(kind="exit", stop_reason=reason, summary=summary))
         return self
+
+    @property
+    def candidate_counts(self):
+        return dict(Counter(e["status"] for e in self.events if e["kind"] == "attempt"))
 
     def summary(self) -> str:
         return (
@@ -80,7 +88,7 @@ class FixAgent:
         self.guard = LoopGuard(
             max_iterations=config["agent"]["max_iterations"],
             token_budget=config["agent"]["token_budget"],
-            stuck_similarity=config["agent"]["stuck_similarity"],
+            stuck_similarity=config["agent"].get("stuck_similarity", 0.8),
         )
 
     def _index(self, root: Path) -> None:
@@ -117,7 +125,9 @@ class FixAgent:
             caller_depth=self.config["indexer"]["caller_depth"],
             callee_depth=self.config["indexer"]["callee_depth"],
         )
-        self.patch_gen = PatchGenerator(self.index, self.llm)
+        self.patch_gen = PatchGenerator(
+            self.index, self.llm, self.config["agent"].get("edit_format", "full")
+        )
         self.failure_parser = FailureParser()
         self.impact = ImpactAnalyzer(self.index, self.call_graph)
 
@@ -155,12 +165,8 @@ class FixAgent:
                 if report.baseline and self.localizer.strategy != "heuristic":
                     query += "\n" + report.baseline.stdout[-4000:]
                 report.localization = self.localizer.localize(query, hint_files, hint_symbols)
-                if report.localization.file_ranking:
-                    report.events.append(dict(kind="file_ranking", paths=report.localization.file_ranking,
-                                              top_files=self.localizer.top_files))
+                self._record_retrieval(report, query)
                 self._requests(report)
-                for item in report.localization.retrieval:
-                    report.events.append(dict(kind="retrieval", query=safe(issue_text), **item))
                 self._iterate(workspace, issue_text, report)
                 if report.visible_passed and apply:
                     error = workspace.deliver(report.best_patch.diff)
@@ -198,8 +204,19 @@ class FixAgent:
         report.events.extend(dict(kind="request", **e) for e in self.llm.requests)
         self.llm.requests.clear()
 
+    def _record_retrieval(self, report, query):
+        if report.localization.file_ranking:
+            report.events.append(dict(kind="file_ranking", paths=report.localization.file_ranking,
+                                      top_files=self.localizer.top_files, round=report.iterations + 1))
+        for item in report.localization.retrieval:
+            report.events.append(dict(kind="retrieval", query=safe(query),
+                                      round=report.iterations + 1, **item))
+
     def _iterate(self, workspace: Workspace, issue: str, report: FixReport) -> None:
         parent = None
+        config = self.config["agent"]
+        state = RetryState(report.baseline, config.get("retry_policy", "feedback")) if report.baseline else None
+        correcting = False
         while True:
             iteration = report.iterations + 1
             decision = self.guard.evaluate(iteration, self.llm, None, report.history)
@@ -207,18 +224,21 @@ class FixAgent:
                 report.stop_reason = decision.reason
                 return
             report.iterations = iteration
+            count = 1 if correcting else config["num_candidates"]
+            correcting = False
             candidates = self.patch_gen.generate_candidates(
-                issue, report.localization, self.config["agent"]["num_candidates"],
+                issue, report.localization, count,
                 report.diagnosis, iteration=iteration,
             )
             self._requests(report)
             patches = {c.patch_id: c for c in candidates}
-            for i in range(1, max(1, self.config["agent"]["num_candidates"]) + 1):
+            for i in range(1, max(1, count) + 1):
                 cid = f"{iteration}.{i}"
                 patch = patches.get(cid)
                 report.events.append(dict(
                     kind="attempt", round=iteration, candidate_id=cid, parent_id=parent,
                     action="edit" if patch else "no_patch",
+                    **self.patch_gen.outcomes.get(cid, {"status": "invalid"}),
                     patch_hash=patch_hash(patch.diff) if patch else None,
                     files=len(patch.changed_files) if patch else 0,
                     lines=patch.diff.count("\n") if patch else 0,
@@ -227,6 +247,19 @@ class FixAgent:
                 report.stop_reason = "Token budget exhausted"
                 return
             if not candidates:
+                if (state and state.policy != "independent" and not state.corrected
+                        and self.patch_gen.anchor_error and not config.get("prediction_only")
+                        and iteration < self.guard.max_iterations):
+                    parent, error = self.patch_gen.anchor_error
+                    report.diagnosis = anchor_diagnosis(self.index, error)
+                    if report.diagnosis:
+                        correcting = state.corrected = True
+                        report.events.append(dict(kind="retry", action="correct_anchor",
+                                                  parent_id=parent, reason=error.reason))
+                        continue
+                if any(v["status"] == "duplicate" for v in self.patch_gen.outcomes.values()):
+                    report.stop_reason = "Repeated patch"
+                    return
                 report.stop_reason = ("Model error" if self.patch_gen.model_errors
                                       else "No valid candidates")
                 return
@@ -244,38 +277,50 @@ class FixAgent:
                 report.stop_reason = "No applicable prediction"
                 return
 
-            fresh = []
+            batch = []
             for candidate in candidates:
-                if not self.guard.check_stuck(candidate, report.history + fresh):
-                    fresh.append(candidate)
-            if not fresh:
-                report.stop_reason = "Repeated patch"
-                return
-            for candidate in fresh:
                 self._evaluate(workspace, candidate, report.baseline)
                 for result in (candidate.screen, candidate.full):
                     if result:
                         report.events.append(observe(result, candidate.patch_id))
+                visible = VisibleCandidate.capture(candidate)
+                batch.append(visible)
                 report.events.append(dict(kind="decision", candidate_id=candidate.patch_id,
-                                          tested=True, eligible=candidate.test_passed))
+                                          tested=candidate.applicable, applicable=candidate.applicable,
+                                          eligible=candidate.test_passed,
+                                          pass_ratio=visible.pass_ratio))
                 report.history.append(candidate)
-                report.candidates_tested += 1
+                report.candidates_tested += int(candidate.applicable)
 
-            winners = [c for c in fresh if c.test_passed]
-            if winners:
-                report.best_patch = min(winners, key=lambda c: (
-                    len(c.changed_files), c.diff.count("\n"), int(c.patch_id.split(".")[-1])
-                ))
+            report.pool += tuple(batch)
+            winner = select(batch)
+            if winner:
+                report.best_patch = patches[winner]
                 report.visible_passed = report.success = True
                 report.stop_reason = "Visible regression suite passed"
                 return
-            results = [c.full or c.screen for c in fresh]
-            if all(r and r.environment_error for r in results):
-                report.infra_error = report.stop_reason = results[0].environment_error
+            viable = []
+            for candidate in candidates:
+                result = candidate.full or candidate.screen
+                if result and result.environment_error:
+                    report.infra_error = report.stop_reason = result.environment_error
+                    return
+                if result:
+                    viable.append(candidate)
+            if not viable:
+                report.stop_reason = "No applicable patch"
                 return
-            feedback = max(fresh, key=lambda c: (c.full is not None, c.pass_ratio))
+            if iteration >= self.guard.max_iterations:
+                continue
+            feedback = max(viable, key=lambda c: (c.full is not None, c.pass_ratio))
             parent = feedback.patch_id
-            report.diagnosis = feedback.diagnosis
+            action, report.diagnosis, evidence = state.update(feedback, candidates, self.call_graph)
+            report.events.append(dict(kind="retry", action=action, parent_id=parent,
+                                      tried=sorted(state.tried)[:32]))
+            if action == "relocate":
+                query = issue + "\n" + evidence
+                report.localization = self.localizer.relocate(query, state.tried)
+                self._record_retrieval(report, query)
 
     def _run(self, root: Path, targets=None, *, stage: str) -> TestResult:
         return TestRunner(root, **self.config["runner"]).run(targets, stage=stage)
@@ -285,10 +330,12 @@ class FixAgent:
             if not GitUtils(root).apply_patch(candidate.diff):
                 candidate.diagnosis = FailureDiagnosis(summary="Patch could not be applied")
                 return
+            candidate.applicable = True
             targets = self.impact.analyze(candidate.diff, candidate.changed_files).selected_tests
             if targets:
                 screen = self._run(root, targets, stage="screen")
                 candidate.screen = screen
+                candidate.pass_ratio = screen.pass_ratio
                 if not screen.passed:
                     candidate.diagnosis = self._diagnose(screen)
                     return

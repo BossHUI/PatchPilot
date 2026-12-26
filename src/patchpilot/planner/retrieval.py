@@ -73,7 +73,7 @@ class Ranking:
     query: str
 
 
-def rank(index: SymbolIndex, issue, top_files=5, hint_files=(), hint_symbols=()):
+def rank(index: SymbolIndex, issue, top_files=5, hint_files=(), hint_symbols=(), tried=()):
     query = issue.replace("\\", "/")
     paths = set(PATH.findall(query)) | set(hint_files or ())
     identifiers = set(WORD.findall(query)) | set(hint_symbols or ())
@@ -98,6 +98,9 @@ def rank(index: SymbolIndex, issue, top_files=5, hint_files=(), hint_symbols=())
 
     lexical = bm25(documents(), query)
     files = fuse(exact, stack, lexical)
+    if tried:
+        attempted = {path for path, _ in tried}
+        files = penalize(files, attempted)
     selected = list(files)[:top_files]
     if not selected:
         selected = sorted(index.files)[:top_files]
@@ -135,7 +138,17 @@ def rank(index: SymbolIndex, issue, top_files=5, hint_files=(), hint_symbols=())
 
     lexical = bm25(definitions(), query)
     scores = fuse(exact, stack, lexical)
+    if tried:
+        attempted = {name for name, sym in symbols.items()
+                     if any(sym.file == path and sym.start_line <= line <= sym.end_line
+                            for path, line in tried)}
+        scores = penalize(scores, attempted)
     # Keep path-only reports usable even with no matching definitions.
     if not scores:
         scores = {name: 0.0 for name in list(symbols)[:5]}
     return Ranking(files, scores, symbols, frames, query)
+
+
+def penalize(scores, attempted):
+    adjusted = {k: v * 0.25 if k in attempted else v for k, v in scores.items()}
+    return dict(sorted(adjusted.items(), key=lambda pair: (-pair[1], pair[0])))

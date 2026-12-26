@@ -15,6 +15,10 @@ llm:
 
 # Agent loop settings
 agent:
+  # Use unique search/replace blocks or the full-file baseline.
+  edit_format: local
+  # independent, feedback (fixed location), or relocate
+  retry_policy: relocate
   # Export an unverified patch for independent grading
   prediction_only: false
   # Number of candidate patches sampled per iteration (Best-of-N)
@@ -23,8 +27,6 @@ agent:
   max_iterations: 4
   # Reserve estimated input and maximum output per request
   token_budget: 60000
-  # Patch similarity threshold above which a loop is considered stuck
-  stuck_similarity: 0.8
 
 # Code indexing settings
 indexer:

@@ -74,8 +74,13 @@ class BugLocalizer:
             notes=f"{len(relevant)} symbols across {len(files)} file(s)",
         )
 
+    def relocate(self, query, tried):
+        ranking = rank(self.index, query, self.top_files, tried=tried)
+        return self.from_ranking(ranking)
+
     def from_ranking(self, ranking) -> LocalizationResult:
-        scores, sources = rerank(ranking, self.call_graph, self.strategy,
+        scores, sources = rerank(ranking, self.call_graph,
+                                 "lexical" if self.strategy == "heuristic" else self.strategy,
                                  self.caller_depth, self.callee_depth)
         budget = self.context_tokens if self.context_tokens is not None else 4096
         context, trace, order = select(self.index, ranking, scores, sources, budget, self.count_tokens)

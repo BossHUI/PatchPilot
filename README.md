@@ -43,7 +43,34 @@ merge overlapping lines and select additional context by relevance per token.
 | Localize | [BugLocalizer](src/patchpilot/planner/localizer.py) combines issue identifiers, traceback frames and optional hints with nearby callers and callees. |
 | Generate | [PatchGenerator](src/patchpilot/planner/patch_gen.py) samples candidate file edits in parallel and converts them to unified diffs. |
 | Evaluate | [ImpactAnalyzer](src/patchpilot/safety/impact.py) selects related tests. [TestRunner](src/patchpilot/runner/test_runner.py) runs pytest and captures failures. |
-| Refine | [FixAgent](src/patchpilot/agent.py) ranks candidates by test results, diff size and file count. Failure summaries provide context for subsequent attempts. |
+| Refine | [RetryState](src/patchpilot/planner/feedback.py) uses failure evidence to revise the patch or revisit localization. [Selection](src/patchpilot/planner/selection.py) ranks verified fixes. |
+
+### Control edits and retries
+
+The default configuration requests local edits (`--edit-format local`). A
+model response can contain several edits across files.
+
+```json
+{"edits":[{"path":"src/fees.py","search":"return price - fee","replace":"return price + fee"}]}
+```
+
+Each search must match exactly once in the original file. Missing, ambiguous
+or overlapping blocks invalidate the whole candidate. Identical resulting
+files are deduplicated across attempts. Use `--edit-format full` to request
+complete files instead.
+
+| Retry policy | What the next attempt receives |
+| --- | --- |
+| `--retry-policy independent` | The original issue and code context. |
+| `--retry-policy feedback` | The same location plus the previous diff, assertion changes, new frames and attempted lines. |
+| `--retry-policy relocate` (default) | The same feedback, with fresh retrieval after two consecutive matching failures. Previously tried locations receive less weight. |
+
+Both feedback policies allow one anchor correction when a batch yields no
+usable edits. All edits start from the pinned revision. A regression after
+the original failures clear adds caller constraints to the next attempt.
+In Python, inspect `FixReport.candidate_counts` for generation outcomes,
+`events` for retry decisions and `pool` for immutable candidate records
+containing only visible evidence.
 
 ### Verify and export a fix
 
