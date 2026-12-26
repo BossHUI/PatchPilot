@@ -1,15 +1,15 @@
-"""Test runner: execute pytest locally or inside a docker sandbox."""
+"""Run pytest with structured results, locally or in a prepared container."""
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
+import time
+import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
-
-from ..utils.logger import get_logger
-
-logger = get_logger(__name__)
 
 
 @dataclass
@@ -22,6 +22,12 @@ class TestResult:
     stdout: str = ""
     failed_tests: List[str] = field(default_factory=list)
     duration: float = 0.0
+    exit_code: Optional[int] = None
+    stage: str = "full"
+    test_ids: List[str] = field(default_factory=list)
+    environment_error: str = ""
+    complete: bool = False
+    skipped: List[str] = field(default_factory=list)
 
 
 class TestRunner:
@@ -30,7 +36,7 @@ class TestRunner:
         repo_root: str | Path,
         framework: str = "pytest",
         use_docker: bool = False,
-        docker_image: str = "python:3.11-slim",
+        docker_image: str = "patchpilot-tests:local",
         timeout: int = 120,
         extra_args: str = "-x -q",
     ):
@@ -41,69 +47,81 @@ class TestRunner:
         self.timeout = timeout
         self.extra_args = extra_args
 
-    def run(self, test_targets: Optional[List[str]] = None) -> TestResult:
+    def run(self, test_targets: Optional[List[str]] = None, *, stage: str = "full") -> TestResult:
+        run_id = "patchpilot-" + uuid.uuid4().hex
+        xml = self.repo_root / (run_id + ".xml")
+        args = shlex.split(self.extra_args)
+        if stage != "screen":
+            # Last occurrence overrides -x and --maxfail from config or PYTEST_ADDOPTS.
+            args.append("--maxfail=0")
+        args.extend(["--rootdir=.", "--confcutdir=.", "--tb=short", "--color=no", "--junitxml=" + xml.name])
+        args.extend(test_targets or [])
         if self.use_docker:
-            return self._run_docker(test_targets)
-        return self._run_local(test_targets)
+            cmd = [
+                "docker", "run", "--name", run_id, "--rm", "--network=none",
+                "--cpus=2", "--memory=2g", "--pids-limit=256",
+                "-v", f"{self.repo_root}:/work", "-w", "/work",
+                self.docker_image, "python", "-m", "pytest", *args,
+            ]
+        else:
+            cmd = [sys.executable, "-m", "pytest", *args]
 
-    def _command(self, test_targets: Optional[List[str]]) -> List[str]:
-        targets = test_targets or []
-        args = self.extra_args.split() if self.extra_args else []
-        return [sys.executable, "-m", "pytest", *args, "--tb=short", *targets]
-
-    def _run_local(self, test_targets: Optional[List[str]]) -> TestResult:
-        cmd = self._command(test_targets)
+        started = time.monotonic()
+        result = TestResult(False, stage=stage)
         try:
             proc = subprocess.run(
-                cmd,
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
+                cmd, cwd=self.repo_root, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=self.timeout,
             )
-            return self._build_result(proc.stdout + "\n" + proc.stderr)
+            result.stdout = proc.stdout + "\n" + proc.stderr
+            result.exit_code = proc.returncode
+            if proc.returncode not in (0, 1):
+                result.environment_error = f"pytest or runner exited with {proc.returncode}"
+            self._read_report(xml, result)
         except subprocess.TimeoutExpired:
-            return TestResult(passed=False, stdout=f"Timeout after {self.timeout}s")
-        except FileNotFoundError as exc:
-            return TestResult(passed=False, stdout=f"pytest not found: {exc}")
-
-    def _run_docker(self, test_targets: Optional[List[str]]) -> TestResult:
-        targets = " ".join(test_targets or [])
-        inner = f"python -m pytest {self.extra_args} --tb=short {targets}"
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{self.repo_root}:/work",
-            "-w",
-            "/work",
-            self.docker_image,
-            "sh",
-            "-c",
-            inner,
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
-            return self._build_result(proc.stdout + "\n" + proc.stderr)
-        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
-            return TestResult(passed=False, stdout=f"docker run failed: {exc}")
+            result.environment_error = f"Timeout after {self.timeout}s"
+            if self.use_docker:
+                try:
+                    subprocess.run(["docker", "rm", "-f", run_id], capture_output=True, timeout=10)
+                    running = subprocess.run(
+                        ["docker", "ps", "-q", "--filter", f"name=^/{run_id}$"],
+                        capture_output=True, timeout=10, check=True,
+                    )
+                    if running.stdout.strip():
+                        result.environment_error += ". Container still running."
+                except (OSError, subprocess.SubprocessError):
+                    result.environment_error += ". Container cleanup unconfirmed."
+        except (ET.ParseError, OSError, ValueError) as exc:
+            result.environment_error = result.environment_error or str(exc)
+        finally:
+            result.duration = time.monotonic() - started
+            xml.unlink(missing_ok=True)
+        return result
 
     @staticmethod
-    def _build_result(output: str) -> TestResult:
-        failed_tests = FailureTestExtractor.collect(output)
-        total, failed, errors = SummaryExtractor.parse(output)
-        passed = failed == 0 and errors == 0 and total > 0 and "passed" in output
-        pass_ratio = (total - failed - errors) / total if total else 0.0
-        return TestResult(
-            passed=passed,
-            total=total,
-            failures=failed,
-            errors=errors,
-            pass_ratio=pass_ratio,
-            stdout=output,
-            failed_tests=failed_tests,
-        )
+    def _read_report(xml: Path, result: TestResult) -> None:
+        cases = ET.parse(xml).findall(".//testcase")
+        for case in cases:
+            case_id = f"{case.get('classname')}::{case.get('name')}"
+            result.test_ids.append(case_id)
+            if case.find("skipped") is not None:
+                result.skipped.append(case_id)
+            if case.find("failure") is not None:
+                result.failures += 1
+                result.failed_tests.append(case_id)
+            if case.find("error") is not None:
+                result.errors += 1
+                result.failed_tests.append(case_id)
+        result.total = len(cases)
+        if not cases:
+            result.environment_error = "No tests collected"
+        if result.errors:
+            result.environment_error = "Test collection or execution error"
+        result.complete = not result.environment_error and "stopping after" not in result.stdout
+        if result.complete:
+            passed = result.total - result.failures - len(result.skipped)
+            result.pass_ratio = passed / result.total
+            result.passed = result.exit_code == 0 and passed > 0 and not result.failures
 
 
 class FailureTestExtractor:

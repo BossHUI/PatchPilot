@@ -25,10 +25,11 @@ dependencies = [
     "openai>=1.0.0",
     "rich>=13.0.0",
     "click>=8.1.0",
+    "pytest>=7.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-cov", "black", "ruff"]
+dev = ["pytest-cov", "black", "ruff"]
 docker = ["docker>=6.0"]
 
 [project.urls]

@@ -11,19 +11,23 @@ from ..indexer.symbol_index import SymbolIndex
 from ..llm.client import LLMClient
 from ..planner.localizer import LocalizationResult
 from ..runner.failure_parser import FailureDiagnosis
+from ..runner.test_runner import TestResult
 from ..utils.git_utils import GitUtils
+from ..runner.workspace import editable
 
 
 @dataclass
 class CandidatePatch:
-    patch_id: int
+    patch_id: str
     diff: str
     changed_files: List[str] = field(default_factory=list)
     reasoning: str = ""
     # Filled after running tests
     test_passed: bool = False
     pass_ratio: float = 0.0
-    score: float = 0.0
+    screen: Optional[TestResult] = None
+    full: Optional[TestResult] = None
+    diagnosis: Optional[FailureDiagnosis] = None
 
 
 SYSTEM_PROMPT = (
@@ -44,20 +48,29 @@ class PatchGenerator:
         localization: LocalizationResult,
         num_candidates: int = 5,
         diagnosis: Optional[FailureDiagnosis] = None,
+        iteration: int = 1,
     ) -> List[CandidatePatch]:
         """Sample N independent fixes in parallel and diff them against originals."""
-        tasks = [
-            self._build_messages(issue_text, localization, diagnosis, seed=i)
-            for i in range(num_candidates)
-        ]
-        candidates: List[CandidatePatch] = []
+        self.model_errors = 0
+        if num_candidates < 1:
+            return []
+        candidates = []
         with ThreadPoolExecutor(max_workers=min(num_candidates, 5)) as pool:
-            results = list(pool.map(lambda msgs: self._safe_chat(msgs), tasks))
-
-        for i, payload in enumerate(results):
-            patch = self._payload_to_patch(i, payload, localization)
-            if patch and patch.diff:
-                candidates.append(patch)
+            futures = []
+            for seed in range(num_candidates):
+                messages = self._build_messages(issue_text, localization, diagnosis, seed)
+                futures.append(pool.submit(self.llm.chat_json, messages, temperature=0.5, max_tokens=4096))
+            for i, future in enumerate(futures, 1):
+                try:
+                    payload = future.result()
+                except json.JSONDecodeError:
+                    continue
+                except Exception:
+                    self.model_errors += 1
+                    continue
+                patch = self._payload_to_patch(f"{iteration}.{i}", payload, localization)
+                if patch:
+                    candidates.append(patch)
         return candidates
 
     # ---- Prompt construction ---------------------------------------
@@ -91,45 +104,33 @@ class PatchGenerator:
             {"role": "user", "content": "\n".join(user_parts)},
         ]
 
-    def _safe_chat(self, messages: List[dict]) -> Optional[dict]:
-        try:
-            return self.llm.chat_json(messages, temperature=0.4 + 0.1, max_tokens=4096)
-        except Exception:
-            return None
-
-    # ---- Conversion -------------------------------------------------
-
     def _payload_to_patch(
-        self, patch_id: int, payload: Optional[dict], localization: LocalizationResult
+        self, patch_id: str, payload: Optional[dict], localization: LocalizationResult
     ) -> Optional[CandidatePatch]:
-        if not payload or "files" not in payload:
+        if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
             return None
-        diffs: List[str] = []
-        changed: List[str] = []
+        root = Path(self.index.repo_root)
+        edits = {}
         for item in payload["files"]:
-            path = item.get("path", "").strip()
-            new_content = item.get("content", "")
-            if not path or not new_content:
-                continue
-            old_content = self._read_file(path)
-            if old_content is None:
-                continue
-            diff = GitUtils.make_unified_diff(path, old_content, new_content)
-            if diff.strip():
-                diffs.append(diff)
-                changed.append(path)
+            if not isinstance(item, dict):
+                return None
+            path, content = item.get("path"), item.get("content")
+            if not isinstance(path, str) or not isinstance(content, str) or not content:
+                return None
+            path = path.replace("\\", "/")
+            if not editable(root, path) or path in edits or "\x00" in content:
+                return None
+            edits[path] = content.replace("\r\n", "\n")
+
+        diffs = {}
+        for path, content in edits.items():
+            try:
+                original = (root / path).read_text(encoding="utf-8")
+            except (UnicodeError, OSError):
+                return None
+            if original != content:
+                diffs[path] = GitUtils.make_unified_diff(path, original, content)
         if not diffs:
             return None
-        return CandidatePatch(
-            patch_id=patch_id,
-            diff="\n".join(diffs),
-            changed_files=changed,
-            reasoning=payload.get("reasoning", ""),
-        )
-
-    def _read_file(self, rel_path: str) -> Optional[str]:
-        path = Path(self.index.repo_root) / rel_path
-        if not path.exists():
-            return None
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        return CandidatePatch(patch_id, "".join(diffs.values()), list(diffs),
+                              reasoning=payload.get("reasoning", ""))

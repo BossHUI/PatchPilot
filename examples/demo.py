@@ -34,7 +34,7 @@ def main() -> int:
         ISSUE,
         hint_files=["src/calculator.py"],
         hint_symbols=["growth_rate"],
-        apply=True,
+        apply=False,
     )
     print(report.summary())
     if report.best_patch:

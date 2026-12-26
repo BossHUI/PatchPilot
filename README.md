@@ -59,22 +59,38 @@ growth should use the original value.
 | Evaluate | [ImpactAnalyzer](src/patchpilot/safety/impact.py) selects related tests. [TestRunner](src/patchpilot/runner/test_runner.py) runs pytest and captures failures. |
 | Refine | [FixAgent](src/patchpilot/agent.py) ranks candidates by test results, diff size and file count. Failure summaries provide context for subsequent attempts. |
 
-### Prototype status
+### Verify and export a fix
 
-The offline example and module tests work independently of the model.
-The current end-to-end repair path stops during `FixReport` initialization
-because the required `success` argument is missing. The retry guard can also
-compare a candidate with itself and stop early.
+Run from a repository root with a committed HEAD. The sample gets its own
+temporary Git baseline. Each pytest run uses a separate copy. Local runs
+execute repository code with the permissions of your Python process.
 
-> **Use a disposable Git clone for repair experiments.** Candidate evaluation
-> runs `git reset --hard HEAD`, including when `--no-apply` skips the final
-> write. A subdirectory can share its parent repository's working tree.
-> The demo and benchmark use a fixture inside this checkout.
+```bash
+patchpilot --repo tests/fixtures/sample_repo --issue-text "growth_rate(50, 100) should be 100" --no-apply --save-patch fix.patch
+```
+
+The baseline records failing tests. Related tests screen candidates before
+a full run checks the original test IDs and skips. Among verified candidates
+in the first successful round, fewer files win, then fewer diff lines, then
+generation order. The report distinguishes visible_passed, applied and
+resolved. Independent grading owns resolved, which starts as null.
+
+Local edits are excluded from evaluation. Delivery requires a clean original
+workspace, the pinned HEAD and a successful git apply --check. If delivery
+fails the CLI exits with an error and still exports the winner when requested.
+Use --predict --save-patch prediction.patch for tasks without visible failures.
+This mode checks patch applicability and leaves grading to an external evaluator.
+
+For Docker, build the test image once with
+`docker build -f Dockerfile.tests -t patchpilot-tests:local .` and enable
+runner.use_docker. For other targets, prepare their dependencies in the
+configured image before execution. Test containers run offline with CPU,
+memory, process and time limits.
 
 ## Configuration
 
 [config/default.yaml](config/default.yaml) defines model settings, graph
-depth, candidate count, test commands and scoring weights. Use `--config` to
+depth, candidate count, pytest options and execution limits. Use `--config` to
 select another complete YAML file. Environment variables override model
 settings.
 

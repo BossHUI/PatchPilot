@@ -55,13 +55,13 @@ class GitUtils:
     def reset_hard(self) -> None:
         self._run("reset", "--hard", "HEAD")
 
-    def apply_patch(self, patch_text: str) -> bool:
+    def apply_patch(self, patch_text: str, *, check_only: bool = False) -> bool:
         """Apply a unified diff via ``git apply``. Returns success."""
         proc = subprocess.run(
-            ["git", "-C", str(self.root), "apply", "--whitespace=nowarn", "-"],
-            input=patch_text,
+            ["git", "-C", str(self.root), "apply", "--whitespace=nowarn",
+             *(["--check"] if check_only else []), "-"],
+            input=patch_text.encode("utf-8"),
             capture_output=True,
-            text=True,
         )
         return proc.returncode == 0
 
@@ -76,7 +76,10 @@ class GitUtils:
             fromfile=f"a/{old_path}",
             tofile=f"b/{old_path}",
         )
-        return "".join(diff)
+        return "".join(
+            line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+            for line in diff
+        )
 
     @staticmethod
     def similarity(text_a: str, text_b: str) -> float:

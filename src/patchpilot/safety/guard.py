@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import List, Optional
 
 from ..llm.client import LLMClient
 from ..planner.patch_gen import CandidatePatch
-from ..utils.git_utils import GitUtils
 
 
 @dataclass
@@ -27,10 +27,10 @@ class LoopGuard:
         self.stuck_similarity = stuck_similarity
 
     def check_iteration_cap(self, iteration: int) -> Optional[GuardDecision]:
-        if iteration >= self.max_iterations:
+        if iteration > self.max_iterations:
             return GuardDecision(
                 should_continue=False,
-                reason=f"Reached max iterations ({self.max_iterations}); falling back to best patch.",
+                reason=f"Reached max iterations ({self.max_iterations}).",
             )
         return None
 
@@ -45,8 +45,16 @@ class LoopGuard:
     def check_stuck(
         self, current: CandidatePatch, history: List[CandidatePatch]
     ) -> Optional[GuardDecision]:
+        # Compare entire edit lines so a different operand counts as a new attempt.
+        def edits(diff):
+            return [line for line in diff.splitlines()
+                    if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
+
+        changes = edits(current.diff)
         for prior in history:
-            sim = GitUtils.similarity(current.diff, prior.diff)
+            if prior is current or prior.changed_files != current.changed_files:
+                continue
+            sim = SequenceMatcher(None, changes, edits(prior.diff), autojunk=False).ratio()
             if sim >= self.stuck_similarity:
                 return GuardDecision(
                     should_continue=False,

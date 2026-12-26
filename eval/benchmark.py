@@ -1,7 +1,7 @@
 """Benchmark harness: run a set of bug tasks and aggregate success metrics.
 
 Each task is a dict with: name, repo, issue, hint_files, hint_symbols.
-The runner reports end-to-end fix rate, mean iterations and token usage.
+The runner reports visible regression pass rate, mean iterations and token usage.
 
 Usage:
     python eval/benchmark.py
@@ -61,6 +61,10 @@ def run(tasks: List[Task]) -> Dict:
             {
                 "name": task.name,
                 "success": report.success,
+                "visible_passed": report.visible_passed,
+                "applied": report.applied,
+                "resolved": report.resolved,
+                "stop_reason": report.stop_reason,
                 "iterations": report.iterations,
                 "candidates": report.candidates_tested,
                 "tokens": agent.llm.usage.total_tokens,
@@ -71,11 +75,13 @@ def run(tasks: List[Task]) -> Dict:
         )
 
     n = len(results)
-    successes = sum(1 for r in results if r["success"])
+    visible = sum(r["visible_passed"] for r in results)
     summary = {
         "tasks": n,
-        "resolved": successes,
-        "fix_rate": successes / n if n else 0.0,
+        "visible_passed": visible,
+        "visible_pass_rate": visible / n if n else 0.0,
+        "resolved": None,
+        "fix_rate": None,
         "mean_iterations": (
             sum(r["iterations"] for r in results) / n if n else 0.0
         ),

@@ -15,6 +15,8 @@ llm:
 
 # Agent loop settings
 agent:
+  # Export an unverified patch for independent grading
+  prediction_only: false
   # Number of candidate patches sampled per iteration (Best-of-N)
   num_candidates: 5
   # Maximum repair iterations before fallback
@@ -40,14 +42,8 @@ runner:
   framework: "pytest"
   # Run tests inside docker if true, else locally
   use_docker: false
-  docker_image: "python:3.11-slim"
-  # Per-test timeout in seconds
+  docker_image: "patchpilot-tests:local"
+  # Per-run timeout in seconds
   timeout: 120
   # Extra pytest args
   extra_args: "-x -q"
-
-# Scoring weights for candidate selection
-scoring:
-  test_pass_weight: 0.6
-  similarity_weight: 0.25
-  scope_weight: 0.15

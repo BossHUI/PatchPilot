@@ -18,15 +18,21 @@ from .utils.config import load_config
 
 
 def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
+    patch = report.best_patch or report.prediction
+    if output_patch and patch:
+        try:
+            Path(output_patch).write_bytes(patch.diff.encode("utf-8"))
+        except OSError as exc:
+            raise click.ClickException(f"Patch export failed: {exc}") from exc
     if Console is None:  # pragma: no cover
-        print("Success" if report.success else "Failed")
+        print(report.summary())
         return
     console = Console()
     console.rule("[bold]PatchPilot[/bold]")
     console.print(report.summary())
-    if report.best_patch:
+    if patch:
         console.print(
-            f"Changed files: {', '.join(report.best_patch.changed_files) or 'none'}"
+            f"Changed files: {', '.join(patch.changed_files) or 'none'}"
         )
         console.print(
             f"Tokens used: {agent.llm.usage.total_tokens} "
@@ -34,10 +40,9 @@ def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
             f"completion {agent.llm.usage.completion_tokens})"
         )
         if output_patch:
-            Path(output_patch).write_text(report.best_patch.diff, encoding="utf-8")
             console.print(f"Patch written to [cyan]{output_patch}[/cyan]")
         console.print(
-            Panel(report.best_patch.diff, title="unified diff", border_style="dim")
+            Panel(patch.diff, title="unified diff", border_style="dim")
         )
 
 
@@ -49,7 +54,8 @@ def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
 @click.option("--hint-symbol", "hint_symbols", multiple=True, help="Function likely at fault (repeatable).")
 @click.option("--config", "config_path", type=click.Path(exists=True), help="Override config YAML.")
 @click.option("--save-patch", type=click.Path(), help="Write the winning patch to this path.")
-@click.option("--no-apply", is_flag=True, help="Skip final patch application. Evaluation still resets the working tree.")
+@click.option("--no-apply", is_flag=True, help="Evaluate in disposable copies and skip the final write.")
+@click.option("--predict", is_flag=True, help="Export an unverified prediction for independent grading.")
 def main(
     repo: str,
     issue: Optional[str],
@@ -59,6 +65,7 @@ def main(
     config_path: Optional[str],
     save_patch: Optional[str],
     no_apply: bool,
+    predict: bool,
 ) -> None:
     """Autonomously localize and fix a bug in a git repository."""
     if issue:
@@ -68,6 +75,8 @@ def main(
         sys.exit(2)
 
     cfg = load_config(config_path)
+    if predict:
+        cfg["agent"]["prediction_only"] = True
     agent = FixAgent(repo, cfg)
     report = agent.fix(
         issue_text,
@@ -76,7 +85,7 @@ def main(
         apply=not no_apply,
     )
     _print_report(agent, report, save_patch)
-    sys.exit(0 if report.success else 1)
+    sys.exit(0 if report.success or (report.prediction and save_patch) else 1)
 
 
 if __name__ == "__main__":
