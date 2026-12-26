@@ -32,6 +32,7 @@ dependencies = [
 dev = ["pytest-cov", "black", "ruff"]
 docker = ["docker>=6.0"]
 benchmark = ["duckdb>=1.1"]
+tokenizer = ["tiktoken>=0.7"]
 
 [project.urls]
 Repository = "https://github.com/BossHUI/PatchPilot"

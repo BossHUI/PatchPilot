@@ -4,7 +4,7 @@ PatchPilot is an experimental coding agent for Python repositories. It uses a
 call graph to find code related to a bug report, asks an OpenAI-compatible
 model for candidate edits, and runs pytest to evaluate the resulting patches.
 
-[Quick start](#quick-start) · [Repair workflow](#repair-workflow) · [Configuration](#configuration) · [Tests](#tests)
+[Quick start](#quick-start) · [Trace a bug offline](#trace-a-bug-offline) · [Repair workflow](#repair-workflow) · [Configuration](#configuration)
 
 ## Quick start
 
@@ -20,34 +20,20 @@ patchpilot --help
 
 ### Trace a bug offline
 
-The bundled calculator reports 50% growth when a value doubles from 50 to
-100. Start with the function named in the report and inspect its callers and
-dependencies. Run this example from the repository root without an API key.
+Run this command in the checkout to inspect the code used to enforce token budgets.
+It reads the committed Git revision, prints ranked source ranges as JSON and
+skips model calls, test execution and edits.
 
-```python
-from pathlib import Path
-
-from patchpilot.indexer.ast_parser import ASTParser
-from patchpilot.indexer.call_graph import CallGraph
-from patchpilot.indexer.symbol_index import SymbolIndex
-
-repo = Path("tests/fixtures/sample_repo")
-parser = ASTParser()
-files = parser.parse_repository(repo)
-index = SymbolIndex.build(repo, parser, files)
-graph = CallGraph(index)
-for file in files:
-    graph.add_extraction(file)
-
-target = index.find_by_name("growth_rate")[0]
-print(target.snippet(repo))
-print("Called by:", sorted(graph.callers(target.qualname)))
-print("Calls:", sorted(graph.callees(target.qualname)))
+```bash
+patchpilot --repo . --issue-text "BudgetExceeded during token reservation" --locate-only --localizer fixed --context-tokens 4096
 ```
 
-The graph connects `growth_rate` to two failing tests and the `safe_divide`
-helper. The function passes the new value as the denominator. Percentage
-growth should use the original value.
+Use `--localizer heuristic` for identifier matches and call neighborhoods.
+`lexical` fuses path and identifier matches, traceback locations and BM25,
+then ranks definitions in the top files. `fixed` also includes nearby
+callers and callees. `graph` uses confidence-weighted random walks in both
+directions. The latter three strategies preserve the first edit window,
+merge overlapping lines and select additional context by relevance per token.
 
 ## Repair workflow
 
@@ -61,12 +47,11 @@ growth should use the original value.
 
 ### Verify and export a fix
 
-Run from a repository root with a committed HEAD. The sample gets its own
-temporary Git baseline. Each pytest run uses a separate copy. Local runs
+Run against a repository with a committed HEAD. Each pytest run uses a separate copy. Local runs
 execute repository code with the permissions of your Python process.
 
 ```bash
-patchpilot --repo tests/fixtures/sample_repo --issue-text "growth_rate(50, 100) should be 100" --no-apply --save-patch fix.patch
+patchpilot --repo ./your-repository --issue ./issue.txt --localizer lexical --no-apply --save-patch fix.patch
 ```
 
 The baseline records failing tests. Related tests screen candidates before
@@ -91,7 +76,11 @@ memory, process and time limits.
 
 [config/default.yaml](config/default.yaml) defines model settings, graph
 depth, candidate count, pytest options and execution limits. Use `--config` to
-select another complete YAML file. Environment variables override model
+select another complete YAML file. Set `indexer.include_low_confidence` to
+include uncertain call edges. The context budget uses a UTF-8 estimate by
+default. For tokenizer-based accounting run `python -m pip install -e ".[tokenizer]"`,
+cache the vocabulary with `python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"`
+and set `indexer.token_encoding` to `o200k_base`. Environment variables override model
 settings.
 
 | Variable | Purpose |
@@ -103,39 +92,6 @@ settings.
 
 Run `patchpilot --help` for issue input, file and symbol hints, and patch
 export options.
-
-## Tests
-
-Run the project suite from the repository root.
-
-```bash
-python -m pytest -q
-```
-
-Run the intentionally broken calculator separately to reproduce the defect.
-
-```bash
-python -m pytest tests/fixtures/sample_repo/tests -q
-```
-
-Expect three passes and two failures, `test_growth_rate_doubles` and
-`test_growth_rate_quarter`. This fixture is reserved for smoke tests.
-
-## Reproducible experiments
-
-Run the five controlled offline tasks and replay their traces from the repository root.
-
-```bash
-python eval/benchmark.py --suite micro
-python eval/benchmark.py --replay eval/results/micro
-```
-
-The offline rule-based transport passed visible checks on 4/5 cases and
-independent grading on 2/5. The [experiment guide](eval/README.md) includes
-the per-task results, grader controls and instructions for the
-[frozen SWE-bench Lite splits](eval/manifests/lite.json). All five pilot
-snapshots passed static preprocessing. Docker was unavailable, so no
-SWE-bench repair rate was measured.
 
 ## License
 

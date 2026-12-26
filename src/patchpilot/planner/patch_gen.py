@@ -88,6 +88,9 @@ class PatchGenerator:
             f"## Bug report\n{issue_text}\n",
             f"## Relevant code\n{localization.context_text}\n",
         ]
+        if any("intervals" in row for row in localization.retrieval):
+            user_parts.append("Line numbers and | are display markers. Omit them from output. "
+                              "Gaps indicate omitted source. Do not delete unseen code.")
         if diagnosis and diagnosis.summary:
             user_parts.append(
                 f"## Previous attempt failed\n{diagnosis.summary}\n"

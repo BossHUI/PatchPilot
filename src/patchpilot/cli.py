@@ -1,6 +1,7 @@
 """Command-line entry point for PatchPilot."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -53,6 +54,9 @@ def _print_report(agent: FixAgent, report, output_patch: Optional[str]) -> None:
 @click.option("--hint-file", "hint_files", multiple=True, help="File likely involved (repeatable).")
 @click.option("--hint-symbol", "hint_symbols", multiple=True, help="Function likely at fault (repeatable).")
 @click.option("--config", "config_path", type=click.Path(exists=True), help="Override config YAML.")
+@click.option("--locate-only", is_flag=True, help="Print ranked source windows without running tests or a model.")
+@click.option("--localizer", type=click.Choice(["heuristic", "lexical", "fixed", "graph"]), help="Retrieval strategy.")
+@click.option("--context-tokens", type=click.IntRange(min=1), help="Source context token budget.")
 @click.option("--save-patch", type=click.Path(), help="Write the winning patch to this path.")
 @click.option("--no-apply", is_flag=True, help="Evaluate in disposable copies and skip the final write.")
 @click.option("--predict", is_flag=True, help="Export an unverified prediction for independent grading.")
@@ -64,6 +68,9 @@ def main(
     hint_symbols: tuple,
     config_path: Optional[str],
     save_patch: Optional[str],
+    localizer: Optional[str],
+    locate_only: bool,
+    context_tokens: Optional[int],
     no_apply: bool,
     predict: bool,
 ) -> None:
@@ -75,8 +82,19 @@ def main(
         sys.exit(2)
 
     cfg = load_config(config_path)
+    if localizer:
+        cfg["indexer"]["strategy"] = localizer
+    if context_tokens:
+        cfg["agent"]["context_tokens"] = context_tokens
     if predict:
         cfg["agent"]["prediction_only"] = True
+    if locate_only:
+        cfg["llm"]["offline"] = True
+        result = FixAgent(repo, cfg).locate(issue_text, hint_files, hint_symbols)
+        click.echo(json.dumps(dict(files=result.file_ranking or result.relevant_files,
+                                   retrieval=result.retrieval, context=result.context_text,
+                                   notes=result.notes), ensure_ascii=False))
+        return
     agent = FixAgent(repo, cfg)
     report = agent.fix(
         issue_text,

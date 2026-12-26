@@ -39,6 +39,7 @@ class Symbol:
 @dataclass
 class SymbolIndex:
     repo_root: str
+    files: Dict[str, FileExtraction] = field(default_factory=dict)
     # qualname -> Symbol
     _by_qualname: Dict[str, Symbol] = field(default_factory=dict)
     # bare name -> list of qualnames (handles duplicates across modules)
@@ -48,7 +49,8 @@ class SymbolIndex:
 
     def add_extraction(self, extraction: FileExtraction) -> None:
         module_hint = self._module_from_file(extraction.file)
-        for raw in extraction.symbols:
+        self.files[extraction.file] = extraction
+        for raw in sorted(extraction.symbols, key=lambda s: (s.start_line, s.name)):
             qualname = self._qualname(module_hint, raw)
             symbol = Symbol(
                 qualname=qualname,
@@ -67,7 +69,7 @@ class SymbolIndex:
 
     @staticmethod
     def _module_from_file(file_path: str) -> str:
-        return Path(file_path).with_suffix("").as_posix().replace("/", ".")
+        return Path(file_path).with_suffix("").as_posix().replace("/", ".").removesuffix(".__init__")
 
     @staticmethod
     def _qualname(module_hint: str, raw: RawSymbol) -> str:
@@ -115,6 +117,6 @@ class SymbolIndex:
         parser = parser or ASTParser()
         extractions = extractions if extractions is not None else parser.parse_repository(repo_root)
         index = cls(repo_root=str(Path(repo_root).resolve()))
-        for ext in extractions:
+        for ext in sorted(extractions, key=lambda e: e.file):
             index.add_extraction(ext)
         return index

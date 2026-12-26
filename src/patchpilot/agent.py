@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 from .indexer.ast_parser import ASTParser
 from .indexer.call_graph import CallGraph
 from .indexer.symbol_index import SymbolIndex
-from .llm.client import BudgetExceeded, LLMClient, Usage
+from .llm.client import BudgetExceeded, LLMClient, Usage, estimate_tokens
 from .experiments import observe, patch_hash, safe
 from .runner.workspace import Workspace
 from .planner.localizer import BugLocalizer, LocalizationResult
@@ -91,21 +91,43 @@ class FixAgent:
         )
         extractions = parser.parse_repository(root)
         self.index = SymbolIndex.build(root, parser, extractions)
-        self.call_graph = CallGraph(self.index)
-        for ext in extractions:
+        self.call_graph = CallGraph(
+            self.index, self.config["indexer"].get("include_low_confidence", False)
+        )
+        for ext in self.index.files.values():
             self.call_graph.add_extraction(ext)
 
+        count = estimate_tokens
+        encoding = self.config["indexer"].get("token_encoding")
+        if encoding:
+            try:
+                import tiktoken
+            except ImportError as exc:
+                raise ValueError("Install tiktoken to use indexer.token_encoding") from exc
+            codec = tiktoken.get_encoding(encoding)
+            count = lambda text: len(codec.encode_ordinary(text))
         self.localizer = BugLocalizer(
             self.index,
             self.call_graph,
             None if self.config["agent"].get("heuristic_only") else self.llm,
             context_tokens=self.config["agent"].get("context_tokens"),
+            strategy=self.config["indexer"].get("strategy", "heuristic"),
+            top_files=self.config["indexer"].get("top_files", 5),
+            count_tokens=count,
             caller_depth=self.config["indexer"]["caller_depth"],
             callee_depth=self.config["indexer"]["callee_depth"],
         )
         self.patch_gen = PatchGenerator(self.index, self.llm)
         self.failure_parser = FailureParser()
         self.impact = ImpactAnalyzer(self.index, self.call_graph)
+
+    def locate(self, issue: str, hint_files=None, hint_symbols=None) -> LocalizationResult:
+        """Inspect a committed snapshot without executing code or making model requests."""
+        with TemporaryDirectory(prefix="pp-") as tmp:
+            workspace = Workspace(self.repo_root, Path(tmp) / "base")
+            self._index(workspace.base)
+            self.localizer.llm = None
+            return self.localizer.localize(issue, hint_files, hint_symbols)
 
     def fix(
         self,
@@ -129,7 +151,13 @@ class FixAgent:
                 if self.guard.check_token_budget(self.llm):
                     report.stop_reason = "Token budget exhausted"
                     return report
-                report.localization = self.localizer.localize(issue_text, hint_files, hint_symbols)
+                query = issue_text
+                if report.baseline and self.localizer.strategy != "heuristic":
+                    query += "\n" + report.baseline.stdout[-4000:]
+                report.localization = self.localizer.localize(query, hint_files, hint_symbols)
+                if report.localization.file_ranking:
+                    report.events.append(dict(kind="file_ranking", paths=report.localization.file_ranking,
+                                              top_files=self.localizer.top_files))
                 self._requests(report)
                 for item in report.localization.retrieval:
                     report.events.append(dict(kind="retrieval", query=safe(issue_text), **item))

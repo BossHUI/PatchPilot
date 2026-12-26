@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import List, Optional, Set
 
 from ..indexer.call_graph import CallGraph
-from ..indexer.symbol_index import Symbol, SymbolIndex
+from ..indexer.symbol_index import SymbolIndex
+from .retrieval import rank
+from .propagation import rerank
+from .windows import select
 from ..llm.client import BudgetExceeded, LLMClient, estimate_tokens
 
 
@@ -19,6 +21,7 @@ class LocalizationResult:
     context_text: str = ""
     notes: str = ""
     retrieval: List[dict] = field(default_factory=list)
+    file_ranking: List[str] = field(default_factory=list)
 
 
 class BugLocalizer:
@@ -30,6 +33,9 @@ class BugLocalizer:
         caller_depth: int = 2,
         callee_depth: int = 1,
         context_tokens: Optional[int] = None,
+        strategy: str = "heuristic",
+        top_files: int = 5,
+        count_tokens=estimate_tokens,
     ):
         self.index = index
         self.call_graph = call_graph
@@ -37,6 +43,9 @@ class BugLocalizer:
         self.caller_depth = caller_depth
         self.callee_depth = callee_depth
         self.context_tokens = context_tokens
+        self.strategy = strategy
+        self.top_files = top_files
+        self.count_tokens = count_tokens
 
     def localize(
         self,
@@ -44,6 +53,9 @@ class BugLocalizer:
         hint_files: Optional[List[str]] = None,
         hint_symbols: Optional[List[str]] = None,
     ) -> LocalizationResult:
+        if self.strategy != "heuristic":
+            ranking = rank(self.index, issue_text, self.top_files, hint_files, hint_symbols)
+            return self.from_ranking(ranking)
         seeds = self._seed_symbols(issue_text, hint_files, hint_symbols)
         relevant: Set[str] = set(seeds)
         for qualname in seeds:
@@ -60,6 +72,19 @@ class BugLocalizer:
             context_text=context,
             retrieval=retrieval,
             notes=f"{len(relevant)} symbols across {len(files)} file(s)",
+        )
+
+    def from_ranking(self, ranking) -> LocalizationResult:
+        scores, sources = rerank(ranking, self.call_graph, self.strategy,
+                                 self.caller_depth, self.callee_depth)
+        budget = self.context_tokens if self.context_tokens is not None else 4096
+        context, trace, order = select(self.index, ranking, scores, sources, budget, self.count_tokens)
+        paths = {item["symbol"]: item["path"] for item in trace}
+        return LocalizationResult(
+            seed_symbols=list(ranking.scores)[:5], relevant_qualnames=set(order),
+            relevant_files=list(dict.fromkeys(paths[name] for name in order)),
+            context_text=context, retrieval=trace, file_ranking=list(ranking.files),
+            notes=f"{self.strategy}: {len(order)} windows, {self.count_tokens(context)} tokens",
         )
 
     # ---- Seeding ----------------------------------------------------
@@ -143,9 +168,9 @@ class BugLocalizer:
                 if sym.kind == "class":
                     snippet = snippet.split("\n", 1)[0]
                 prefix = [header] if header else []
-                tokens = estimate_tokens(snippet)
+                tokens = self.count_tokens(snippet)
                 if self.context_tokens is not None:
-                    size = estimate_tokens("\n".join([*parts, *prefix, snippet]) + "\n")
+                    size = self.count_tokens("\n".join([*parts, *prefix, snippet]) + "\n")
                     if size > self.context_tokens:
                         snippet = ""
                 if snippet:

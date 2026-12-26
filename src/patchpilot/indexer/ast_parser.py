@@ -31,8 +31,11 @@ class RawSymbol:
 class FileExtraction:
     file: str
     symbols: List[RawSymbol] = field(default_factory=list)
-    # caller qualified-name -> set of callee bare names invoked inside it
+    # Preserve receiver expressions and the lexical scope of imports.
     calls: Dict[str, List[str]] = field(default_factory=dict)
+    imports: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    import_lines: List[Tuple[int, int]] = field(default_factory=list)
+    source: str = field(default="", repr=False)
 
 
 class _PythonVisitor(ast.NodeVisitor):
@@ -41,6 +44,7 @@ class _PythonVisitor(ast.NodeVisitor):
         self.source_lines = source_lines
         self.extraction = FileExtraction(file=rel_path)
         self._scope_stack: List[str] = []
+        self._classes = set()
 
     @property
     def current_qualname(self) -> str:
@@ -58,8 +62,8 @@ class _PythonVisitor(ast.NodeVisitor):
         return "\n".join(lines).split(":", 1)[0].strip()
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        parent = self._scope_stack[-1] if self._scope_stack else None
-        kind = "method" if parent else "function"
+        parent = ".".join(self._scope_stack) or None
+        kind = "method" if parent in self._classes else "function"
         self._scope_stack.append(node.name)
         qualname = self.current_qualname
 
@@ -67,7 +71,7 @@ class _PythonVisitor(ast.NodeVisitor):
             name=node.name,
             kind=kind,
             file=self.rel_path,
-            start_line=node.lineno,
+            start_line=min([node.lineno, *(d.lineno for d in node.decorator_list)]),
             end_line=getattr(node, "end_lineno", node.lineno),
             signature=self._signature(node),
             docstring=self._docstring(node),
@@ -88,35 +92,52 @@ class _PythonVisitor(ast.NodeVisitor):
         self._visit_function(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        parent = ".".join(self._scope_stack) or None
         self._scope_stack.append(node.name)
+        self._classes.add(self.current_qualname)
         raw = RawSymbol(
             name=node.name,
             kind="class",
             file=self.rel_path,
-            start_line=node.lineno,
+            start_line=min([node.lineno, *(d.lineno for d in node.decorator_list)]),
             end_line=getattr(node, "end_lineno", node.lineno),
             signature=f"class {node.name}",
             docstring=self._docstring(node),
-            parent=None,
+            parent=parent,
         )
         self.extraction.symbols.append(raw)
         for child in ast.iter_child_nodes(node):
             self.visit(child)
         self._scope_stack.pop()
 
-    def visit_Call(self, node: ast.Call) -> None:
-        callee = self._call_name(node.func)
-        if callee:
-            self.extraction.calls.setdefault(self.current_qualname, []).append(callee)
-        self.generic_visit(node)
+    def visit_Import(self, node):
+        self.extraction.import_lines.append((node.lineno, node.end_lineno))
+        scope = self.extraction.imports.setdefault(self.current_qualname, {})
+        for alias in node.names:
+            name = alias.name.split(".")[0]
+            scope[alias.asname or name] = alias.name if alias.asname else name
 
-    @staticmethod
-    def _call_name(func: ast.AST) -> Optional[str]:
+    def visit_ImportFrom(self, node):
+        self.extraction.import_lines.append((node.lineno, node.end_lineno))
+        scope = self.extraction.imports.setdefault(self.current_qualname, {})
+        package = self.rel_path.split("/")[:-node.level] if node.level else []
+        for alias in node.names:
+            target = [*package, node.module, alias.name]
+            scope[alias.asname or alias.name] = ".".join(part for part in target if part)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        parts = []
+        func = node.func
+        while isinstance(func, ast.Attribute):
+            parts.append(func.attr)
+            func = func.value
         if isinstance(func, ast.Name):
-            return func.id
-        if isinstance(func, ast.Attribute):
-            return func.attr
-        return None
+            parts.append(func.id)
+            callee = ".".join(reversed(parts))
+        else:
+            callee = "<dynamic>"
+        self.extraction.calls.setdefault(self.current_qualname, []).append(callee)
+        self.generic_visit(node)
 
 
 class ASTParser:
@@ -167,9 +188,10 @@ class ASTParser:
         try:
             tree = ast.parse(source)
         except SyntaxError:
-            return FileExtraction(file=rel_path)
+            return FileExtraction(file=rel_path, source=source)
         visitor = _PythonVisitor(rel_path, lines)
         visitor.visit(tree)
+        visitor.extraction.source = source
         return visitor.extraction
 
     def parse_repository(self, repo_root: str | Path) -> List[FileExtraction]:

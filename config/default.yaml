@@ -32,6 +32,12 @@ indexer:
   extensions: [".py"]
   # Directories to ignore
   ignore_dirs: [".git", "__pycache__", "node_modules", ".venv", "venv", "build", "dist", ".tox"]
+  # heuristic, lexical, fixed or graph
+  strategy: heuristic
+  # Optional tiktoken encoding, e.g. o200k_base. Null uses a UTF-8 estimate.
+  token_encoding: null
+  top_files: 5
+  include_low_confidence: false
   # Upstream (callers) depth when pruning context
   caller_depth: 2
   # Downstream (callees) depth when pruning context
