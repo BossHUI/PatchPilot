@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from ..indexer.symbol_index import SymbolIndex
-from ..llm.client import LLMClient
+from ..llm.client import BudgetExceeded, LLMClient
 from ..planner.localizer import LocalizationResult
 from ..runner.failure_parser import FailureDiagnosis
 from ..runner.test_runner import TestResult
@@ -59,11 +59,13 @@ class PatchGenerator:
             futures = []
             for seed in range(num_candidates):
                 messages = self._build_messages(issue_text, localization, diagnosis, seed)
-                futures.append(pool.submit(self.llm.chat_json, messages, temperature=0.5, max_tokens=4096))
+                futures.append(pool.submit(
+                    self.llm.chat_json, messages, candidate_id=f"{iteration}.{seed + 1}"
+                ))
             for i, future in enumerate(futures, 1):
                 try:
                     payload = future.result()
-                except json.JSONDecodeError:
+                except (BudgetExceeded, json.JSONDecodeError):
                     continue
                 except Exception:
                     self.model_errors += 1

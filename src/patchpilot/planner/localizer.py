@@ -8,7 +8,7 @@ from typing import List, Optional, Set
 
 from ..indexer.call_graph import CallGraph
 from ..indexer.symbol_index import Symbol, SymbolIndex
-from ..llm.client import LLMClient
+from ..llm.client import BudgetExceeded, LLMClient, estimate_tokens
 
 
 @dataclass
@@ -18,6 +18,7 @@ class LocalizationResult:
     relevant_files: List[str] = field(default_factory=list)
     context_text: str = ""
     notes: str = ""
+    retrieval: List[dict] = field(default_factory=list)
 
 
 class BugLocalizer:
@@ -49,12 +50,13 @@ class BugLocalizer:
             )
 
         files = sorted({self.index.get(q).file for q in relevant if self.index.get(q)})
-        context = self._assemble_context(relevant, files)
+        context, retrieval = self._assemble_context(relevant, files)
         return LocalizationResult(
             seed_symbols=seeds,
             relevant_qualnames=relevant,
             relevant_files=files,
             context_text=context,
+            retrieval=retrieval,
             notes=f"{len(relevant)} symbols across {len(files)} file(s)",
         )
 
@@ -88,7 +90,7 @@ class BugLocalizer:
 
         # Identifier-like tokens in the issue matched against symbol names
         if len(seeds) < 2:
-            tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", issue_text))
+            tokens = dict.fromkeys(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", issue_text))
             for token in tokens:
                 resolved = self.index.resolve_best(token)
                 if resolved and resolved.qualname not in seeds:
@@ -116,6 +118,8 @@ class BugLocalizer:
             data = self.llm.chat_json(messages, max_tokens=200)
             resolved = self.index.get(data.get("qualname", ""))
             return [resolved.qualname] if resolved else []
+        except BudgetExceeded:
+            raise
         except Exception:
             return []
 
@@ -125,21 +129,24 @@ class BugLocalizer:
 
     # ---- Context assembly ------------------------------------------
 
-    def _assemble_context(self, qualnames: Set[str], files: List[str]) -> str:
-        parts: List[str] = []
-        for file_path in files:
-            parts.append(f"# File: {file_path}")
-            file_symbols = [
-                s for s in self.index.symbols_in_file(file_path) if s.qualname in qualnames
-            ]
-            for sym in file_symbols:
-                if sym.kind == "class":
-                    # Classes: keep signature + docstring, body pulled via methods
-                    if sym.docstring:
-                        parts.append(f'"""{sym.docstring}"""')
+    def _assemble_context(self, qualnames: Set[str], files: List[str]) -> tuple[str, list]:
+        parts = []
+        retrieval = []
+        for path in files:
+            parts.append(f"# File: {path}")
+            for sym in self.index.symbols_in_file(path):
+                if sym.qualname not in qualnames:
                     continue
-                snippet = sym.snippet(self.index.repo_root)
+                snippet = sym.snippet(self.index.repo_root).rstrip()
+                if sym.kind == "class":
+                    snippet = snippet.split("\n", 1)[0]
                 if snippet:
-                    parts.append(snippet.rstrip())
+                    parts.append(snippet)
+                retrieval.append(dict(
+                    rank=len(retrieval) + 1, path=path, symbol=sym.qualname,
+                    start=sym.start_line, end=sym.end_line,
+                    included_end=sym.start_line + snippet.count("\n") if snippet else None,
+                    tokens=estimate_tokens(snippet), source="heuristic",
+                ))
             parts.append("")
-        return "\n".join(parts)
+        return "\n".join(parts), retrieval

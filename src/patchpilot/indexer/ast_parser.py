@@ -183,7 +183,7 @@ class ASTParser:
 
     def _iter_source_files(self, repo_root: Path):
         for dirpath, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = [d for d in dirnames if d not in self.ignore_dirs]
-            for filename in filenames:
+            dirnames[:] = sorted(d for d in dirnames if d not in self.ignore_dirs)
+            for filename in sorted(filenames):
                 if filename.endswith(self.extensions):
                     yield Path(dirpath) / filename

@@ -9,8 +9,8 @@ llm:
   model: "gpt-4o"
   # Small model used for cheap diagnosis (set null to reuse main model)
   small_model: null
-  temperature: 0.2
-  max_tokens: 2048
+  temperature: 0.5
+  max_tokens: 4096
   request_timeout: 120
 
 # Agent loop settings
@@ -21,7 +21,7 @@ agent:
   num_candidates: 5
   # Maximum repair iterations before fallback
   max_iterations: 4
-  # Token budget hard stop per task
+  # Reserve estimated input and maximum output per request
   token_budget: 60000
   # Patch similarity threshold above which a loop is considered stuck
   stuck_similarity: 0.8

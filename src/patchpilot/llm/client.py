@@ -3,12 +3,22 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic UTF-8 approximation for OpenAI-compatible providers."""
+    return (len(text.encode("utf-8")) + 2) // 3
 
 
 @dataclass
@@ -17,6 +27,7 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     calls: int = 0
+    estimated_calls: int = 0
 
     def add(self, prompt: int, completion: int) -> None:
         self.prompt_tokens += prompt
@@ -42,7 +53,8 @@ class LLMClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.small_model = small_model
-        self.usage = Usage()
+        self._lock = Lock()
+        self.reset()
         self._client = None
         try:
             from openai import OpenAI
@@ -51,9 +63,26 @@ class LLMClient:
                 base_url=base_url or None,
                 api_key=api_key or "not-set",
                 timeout=request_timeout,
+                max_retries=0,  # Account every retry here.
             )
         except Exception as exc:  # pragma: no cover
             logger.warning(f"OpenAI client unavailable: {exc}")
+
+    def reset(self, token_budget: Optional[int] = None) -> None:
+        self.usage = Usage()
+        self.budget = token_budget
+        self.reserved = 0
+        self.requests = []
+        self.budget_blocked = False
+
+    def _reserve(self, cost: int, event: dict) -> None:
+        with self._lock:
+            projected = self.usage.total_tokens + self.reserved + cost
+            if self.budget is not None and projected > self.budget:
+                self.budget_blocked = True
+                self.requests.append(dict(event, status="budget_blocked", required=cost))
+                raise BudgetExceeded("Token budget exhausted")
+            self.reserved += cost
 
     @property
     def available(self) -> bool:
@@ -67,6 +96,7 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         json_mode: bool = False,
         retries: int = 2,
+        candidate_id: Optional[str] = None,
     ) -> str:
         if not self.available:
             raise RuntimeError("LLM client is not available (install openai / set API key)")
@@ -80,22 +110,46 @@ class LLMClient:
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        last_exc: Optional[Exception] = None
+        prompt = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        reserve = prompt + kwargs["max_tokens"]
         for attempt in range(retries + 1):
+            event = dict(stage="generate" if candidate_id else "localize",
+                         candidate_id=candidate_id, retry=attempt, model=kwargs["model"],
+                         temperature=kwargs["temperature"], max_tokens=kwargs["max_tokens"])
+            self._reserve(reserve, event)
+            # An interrupted request may still be billed. Charge the reservation
+            # if no response arrived, then reserve again for each retry.
+            used_in, used_out = prompt, kwargs["max_tokens"]
+            estimated = True
+            start = time.monotonic()
             try:
-                resp = self._client.chat.completions.create(**kwargs)
-                usage = getattr(resp, "usage", None)
-                if usage:
-                    self.usage.add(
-                        getattr(usage, "prompt_tokens", 0),
-                        getattr(usage, "completion_tokens", 0),
-                    )
-                return resp.choices[0].message.content or ""
-            except Exception as exc:  # pragma: no cover - network dependent
-                last_exc = exc
-                if attempt < retries:
-                    time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError(f"LLM chat failed after retries: {last_exc}")
+                response = self._client.chat.completions.create(**kwargs)
+                content = response.choices[0].message.content or ""
+                usage = getattr(response, "usage", None)
+                actual_in = getattr(usage, "prompt_tokens", None)
+                actual_out = getattr(usage, "completion_tokens", None)
+                if isinstance(actual_in, int) and isinstance(actual_out, int):
+                    used_in, used_out = actual_in, actual_out
+                    estimated = False
+                else:
+                    used_out = estimate_tokens(content)
+                event["status"] = "ok"
+                return content
+            except Exception as exc:
+                event["status"] = type(exc).__name__
+                if attempt == retries:
+                    raise RuntimeError("LLM chat failed") from exc
+            finally:
+                with self._lock:
+                    self.reserved -= reserve
+                    self.usage.add(used_in, used_out)
+                    self.usage.estimated_calls += int(estimated)
+                    self.requests.append(dict(
+                        event, estimated=estimated, prompt_tokens=used_in,
+                        completion_tokens=used_out, duration_ms=round((time.monotonic()-start)*1000),
+                    ))
+            time.sleep(1.5 * (attempt + 1))
+        raise ValueError("retries must be non-negative")
 
     def chat_small(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:
         """Use the cheaper small model when configured, else the main one."""

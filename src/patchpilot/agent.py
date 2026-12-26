@@ -1,7 +1,7 @@
 """Core agent orchestration: localize -> sample patches -> test -> verify -> iterate."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from subprocess import CalledProcessError
@@ -10,7 +10,8 @@ from typing import Dict, List, Optional
 from .indexer.ast_parser import ASTParser
 from .indexer.call_graph import CallGraph
 from .indexer.symbol_index import SymbolIndex
-from .llm.client import LLMClient, Usage
+from .llm.client import BudgetExceeded, LLMClient, Usage
+from .experiments import observe, patch_hash, safe
 from .runner.workspace import Workspace
 from .planner.localizer import BugLocalizer, LocalizationResult
 from .planner.patch_gen import CandidatePatch, PatchGenerator
@@ -37,6 +38,19 @@ class FixReport:
     resolved: Optional[bool] = None
     stop_reason: str = ""
     baseline: Optional[TestResult] = None
+
+    events: List[dict] = field(default_factory=list)
+    infra_error: str = ""
+
+    def finish(self, usage: Usage):
+        winner = self.best_patch or self.prediction
+        reason = safe(self.stop_reason)
+        summary = dict(candidate_id=winner.patch_id if winner else None,
+                       patch_hash=patch_hash(winner.diff) if winner else None,
+                       iterations=self.iterations, candidates_tested=self.candidates_tested,
+                       stop_reason=reason, cost=asdict(usage))
+        self.events.append(dict(kind="exit", stop_reason=reason, summary=summary))
+        return self
 
     def summary(self) -> str:
         return (
@@ -98,7 +112,7 @@ class FixAgent:
         hint_symbols: Optional[List[str]] = None,
         apply: bool = True,
     ) -> FixReport:
-        self.llm.usage = Usage()
+        self.llm.reset(self.guard.token_budget)
         report = FixReport(success=False)
         try:
             with TemporaryDirectory(prefix="pp-") as tmp:
@@ -107,10 +121,12 @@ class FixAgent:
                 with workspace.checkout() as root:
                     report.baseline = self._run(root, stage="baseline")
                 baseline = report.baseline
+                report.events.append(observe(baseline))
                 predict = self.config["agent"].get("prediction_only", False)
                 if baseline.environment_error or not baseline.complete:
                     report.stop_reason = baseline.environment_error or "Incomplete baseline"
                     if not (predict and baseline.exit_code == 5 and not baseline.total):
+                        report.infra_error = report.stop_reason
                         return report
                 elif baseline.passed or not baseline.failures:
                     report.stop_reason = "Defect not reproduced in visible tests"
@@ -120,6 +136,9 @@ class FixAgent:
                     report.stop_reason = "Token budget exhausted"
                     return report
                 report.localization = self.localizer.localize(issue_text, hint_files, hint_symbols)
+                self._requests(report)
+                for item in report.localization.retrieval:
+                    report.events.append(dict(kind="retrieval", query=safe(issue_text), **item))
                 self._iterate(workspace, issue_text, report)
                 if report.visible_passed and apply:
                     error = workspace.deliver(report.best_patch.diff)
@@ -127,12 +146,23 @@ class FixAgent:
                     if error:
                         report.stop_reason = error
                         report.success = False
+        except BudgetExceeded:
+            report.stop_reason = "Token budget exhausted"
         except (ValueError, OSError, CalledProcessError) as exc:
+            report.infra_error = type(exc).__name__
             report.success = False
             report.stop_reason = str(exc)
+        finally:
+            self._requests(report)
+            report.finish(self.llm.usage)
         return report
 
+    def _requests(self, report):
+        report.events.extend(dict(kind="request", **e) for e in self.llm.requests)
+        self.llm.requests.clear()
+
     def _iterate(self, workspace: Workspace, issue: str, report: FixReport) -> None:
+        parent = None
         while True:
             iteration = report.iterations + 1
             decision = self.guard.evaluate(iteration, self.llm, None, report.history)
@@ -144,6 +174,21 @@ class FixAgent:
                 issue, report.localization, self.config["agent"]["num_candidates"],
                 report.diagnosis, iteration=iteration,
             )
+            self._requests(report)
+            patches = {c.patch_id: c for c in candidates}
+            for i in range(1, max(1, self.config["agent"]["num_candidates"]) + 1):
+                cid = f"{iteration}.{i}"
+                patch = patches.get(cid)
+                report.events.append(dict(
+                    kind="attempt", round=iteration, candidate_id=cid, parent_id=parent,
+                    action="edit" if patch else "no_patch",
+                    patch_hash=patch_hash(patch.diff) if patch else None,
+                    files=len(patch.changed_files) if patch else 0,
+                    lines=patch.diff.count("\n") if patch else 0,
+                ))
+            if not candidates and self.llm.budget_blocked:
+                report.stop_reason = "Token budget exhausted"
+                return
             if not candidates:
                 report.stop_reason = ("Model error" if self.patch_gen.model_errors
                                       else "No valid candidates")
@@ -152,7 +197,10 @@ class FixAgent:
             if self.config["agent"].get("prediction_only", False):
                 for candidate in candidates:
                     with workspace.checkout() as root:
-                        if GitUtils(root).apply_patch(candidate.diff, check_only=True):
+                        valid = GitUtils(root).apply_patch(candidate.diff, check_only=True)
+                        report.events.append(dict(kind="decision", candidate_id=candidate.patch_id,
+                                                  tested=False, eligible=valid))
+                        if valid:
                             report.prediction = candidate
                             report.stop_reason = (report.stop_reason or "Prediction only") + ". Awaiting independent grading"
                             return
@@ -168,6 +216,11 @@ class FixAgent:
                 return
             for candidate in fresh:
                 self._evaluate(workspace, candidate, report.baseline)
+                for result in (candidate.screen, candidate.full):
+                    if result:
+                        report.events.append(observe(result, candidate.patch_id))
+                report.events.append(dict(kind="decision", candidate_id=candidate.patch_id,
+                                          tested=True, eligible=candidate.test_passed))
                 report.history.append(candidate)
                 report.candidates_tested += 1
 
@@ -181,9 +234,10 @@ class FixAgent:
                 return
             results = [c.full or c.screen for c in fresh]
             if all(r and r.environment_error for r in results):
-                report.stop_reason = results[0].environment_error
+                report.infra_error = report.stop_reason = results[0].environment_error
                 return
             feedback = max(fresh, key=lambda c: (c.full is not None, c.pass_ratio))
+            parent = feedback.patch_id
             report.diagnosis = feedback.diagnosis
 
     def _run(self, root: Path, targets=None, *, stage: str) -> TestResult:
